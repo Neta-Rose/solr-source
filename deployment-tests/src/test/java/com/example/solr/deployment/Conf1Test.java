@@ -55,7 +55,7 @@ class Conf1Test {
   }
 
   @Test
-  void hybridTokenizerAndUppercaseFilterAnalyzeTitles() {
+  void hybridTokenizerAnalyzesTitles() {
     assertThat(ids(solr.query(params("q", "title:iron")))).containsExactly("1");
   }
 

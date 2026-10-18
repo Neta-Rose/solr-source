@@ -9,7 +9,6 @@ Compose SolrCloud for running them. Design decisions and invariants live in
 | [`clause-stats`](source/search-components/clause-stats) | query parser + search component | `{!tap}`, `clauseStats` |
 | [`weak-not-query-parser`](source/query-parsers/weak-not-query-parser) | query parser | `{!weakNot}` |
 | [`whitespace-hybrid-tokenizer`](source/tokenizers/whitespace-hybrid-tokenizer) | tokenizer | `whitespaceHybrid` |
-| [`uppercase-mock`](source/token-filters/uppercase-mock) | token filter | `uppercaseMock` |
 
 ## Quick start
 
@@ -164,7 +163,3 @@ code point, which starts the remainder (`https://host.com/a/b/c` | `/end`).
 
 `rule` is `java` (`Character.isWhitespace`) or `unicode` (White_Space property). Within the limit
 the output, offsets included, is identical to `WhitespaceTokenizer`.
-
-## `uppercase-mock`
-
-`<filter name="uppercaseMock"/>` upper-cases every token. A minimal reference filter.
