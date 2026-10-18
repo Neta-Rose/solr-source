@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<config>
+  <luceneMatchVersion>10.0.0</luceneMatchVersion>
+  <dataDir>${solr.data.dir:}</dataDir>
+  <directoryFactory name="DirectoryFactory" class="solr.NRTCachingDirectoryFactory"/>
+  <schemaFactory class="ClassicIndexSchemaFactory"/>
+
+  <updateHandler class="solr.DirectUpdateHandler2">
+    <updateLog/>
+  </updateHandler>
+
+  <query>
+    <filterCache size="512" initialSize="512" autowarmCount="0"/>
+    <queryResultCache size="512" initialSize="512" autowarmCount="0"/>
+    <documentCache size="512" initialSize="512" autowarmCount="0"/>
+  </query>
+
+  <requestHandler name="/select" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="df">content</str>
+    </lst>
+    <arr name="last-components">
+      <str>clauseStats</str>
+    </arr>
+  </requestHandler>
+  <requestHandler name="/update" class="solr.UpdateRequestHandler"/>
+
+  <queryParser name="tap" class="com.example.solr.clausestats.TapQParserPlugin"/>
+  <searchComponent name="clauseStats" class="com.example.solr.clausestats.ClauseStatsComponent"/>
+  <statsCache class="org.apache.solr.search.stats.ExactStatsCache"/>
+</config>

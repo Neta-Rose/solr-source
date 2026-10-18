@@ -42,15 +42,9 @@
   <requestHandler name="/update" class="solr.UpdateRequestHandler"/>
 
   <queryParser name="tap" class="com.example.solr.clausestats.TapQParserPlugin"/>
-  <queryParser name="weakNot" class="com.example.solr.weaknot.WeakNotQueryParser"/>
+  <queryParser name="weakNot" class="com.example.solr.weaknot.WeakNotQParserPlugin"/>
   <searchComponent name="clauseStats" class="com.example.solr.clausestats.ClauseStatsComponent"/>
 
-  <!--
-    Required for cross-shard score attribution. Without it Solr computes IDF per shard, so each
-    shard's scores sit on their own scale and summing them is meaningless; clause-stats detects
-    that and drops every score-derived field with a scores_not_comparable_across_shards warning.
-    clauseStats.collect=count needs none of this.
-  -->
   <statsCache class="org.apache.solr.search.stats.ExactStatsCache"/>
 
   <requestHandler name="/admin/ping" class="solr.PingRequestHandler">
