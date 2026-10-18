@@ -1,0 +1,148 @@
+name: solr-dev
+
+services:
+  zoo1:
+    image: zookeeper:3.9
+    hostname: zoo1
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: server.1=zoo1:2888:3888;2181 server.2=zoo2:2888:3888;2181 server.3=zoo3:2888:3888;2181
+    volumes:
+      - zoo1-data:/data
+      - zoo1-logs:/datalog
+    healthcheck:
+      test: ["CMD-SHELL", "zkServer.sh status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  zoo2:
+    image: zookeeper:3.9
+    hostname: zoo2
+    environment:
+      ZOO_MY_ID: 2
+      ZOO_SERVERS: server.1=zoo1:2888:3888;2181 server.2=zoo2:2888:3888;2181 server.3=zoo3:2888:3888;2181
+    volumes:
+      - zoo2-data:/data
+      - zoo2-logs:/datalog
+    healthcheck:
+      test: ["CMD-SHELL", "zkServer.sh status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  zoo3:
+    image: zookeeper:3.9
+    hostname: zoo3
+    environment:
+      ZOO_MY_ID: 3
+      ZOO_SERVERS: server.1=zoo1:2888:3888;2181 server.2=zoo2:2888:3888;2181 server.3=zoo3:2888:3888;2181
+    volumes:
+      - zoo3-data:/data
+      - zoo3-logs:/datalog
+    healthcheck:
+      test: ["CMD-SHELL", "zkServer.sh status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  solr1:
+    image: solr-plugins-dev:latest
+    build:
+      context: ..
+      dockerfile: ci/Dockerfile
+    hostname: solr1
+    tty: true
+    ports:
+      - "8983:8983"
+    environment:
+      ZK_HOST: zoo1:2181,zoo2:2181,zoo3:2181
+      SOLR_HOST: solr1
+      LOG4J_PROPS: /opt/solr/server/resources/log4j2.xml
+    volumes:
+      - solr1-data:/var/solr
+      - ../configs:/configs:ro
+    depends_on:
+      zoo1:
+        condition: service_healthy
+      zoo2:
+        condition: service_healthy
+      zoo3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8983/solr/admin/info/system?wt=json || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  solr2:
+    profiles: ["multi"]
+    image: solr-plugins-dev:latest
+    hostname: solr2
+    tty: true
+    ports:
+      - "8984:8983"
+    environment:
+      ZK_HOST: zoo1:2181,zoo2:2181,zoo3:2181
+      SOLR_HOST: solr2
+      LOG4J_PROPS: /opt/solr/server/resources/log4j2.xml
+    volumes:
+      - solr2-data:/var/solr
+      - ../configs:/configs:ro
+    depends_on:
+      solr1:
+        condition: service_healthy
+
+  solr3:
+    profiles: ["multi"]
+    image: solr-plugins-dev:latest
+    hostname: solr3
+    tty: true
+    ports:
+      - "8985:8983"
+    environment:
+      ZK_HOST: zoo1:2181,zoo2:2181,zoo3:2181
+      SOLR_HOST: solr3
+      LOG4J_PROPS: /opt/solr/server/resources/log4j2.xml
+    volumes:
+      - solr3-data:/var/solr
+      - ../configs:/configs:ro
+    depends_on:
+      solr1:
+        condition: service_healthy
+
+  solr-coordinator:
+    profiles: ["coordinator"]
+    image: solr-plugins-dev:latest
+    hostname: solr-coordinator
+    tty: true
+    ports:
+      - "8986:8983"
+    environment:
+      ZK_HOST: zoo1:2181,zoo2:2181,zoo3:2181
+      SOLR_HOST: solr-coordinator
+      LOG4J_PROPS: /opt/solr/server/resources/log4j2.xml
+      # Solr 10: the overseer role takes allowed/disallowed/preferred, not on/off. "overseer:off"
+      # is rejected outright with "Unknown role mode 'off' for role 'overseer'" and the node dies.
+      SOLR_OPTS: "-Dsolr.node.roles=coordinator:on,data:off,overseer:disallowed"
+    volumes:
+      - solr-coordinator-data:/var/solr
+    depends_on:
+      solr1:
+        condition: service_healthy
+
+volumes:
+  zoo1-data:
+  zoo1-logs:
+  zoo2-data:
+  zoo2-logs:
+  zoo3-data:
+  zoo3-logs:
+  solr1-data:
+  solr2-data:
+  solr3-data:
+  solr-coordinator-data:

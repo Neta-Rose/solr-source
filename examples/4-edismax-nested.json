@@ -1,0 +1,308 @@
+{
+  "query": {
+    "bool": {
+      "should": [
+        {
+          "bool": {
+            "should": [
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^2.0 _text_^0.5",
+                        "tie": "0.1",
+                        "query": "alpha"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^2.0 _text_^0.5",
+                        "tie": "0.1",
+                        "query": "beta"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^2.0 _text_^0.5",
+                        "tie": "0.1",
+                        "query": "gamma"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^2.0 _text_^0.5",
+                        "tie": "0.1",
+                        "query": "delta"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "edismax": {
+                  "qf": "body^1.2 _text_^0.3",
+                  "tie": "0.1",
+                  "query": "always"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^0.8",
+                        "tie": "0.1",
+                        "query": "alfa"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.8",
+                        "tie": "0.1",
+                        "query": "bta"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.8",
+                        "tie": "0.1",
+                        "query": "gama"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.8",
+                        "tie": "0.1",
+                        "query": "delt"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^0.6",
+                        "tie": "0.1",
+                        "query": "omega"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.6",
+                        "tie": "0.1",
+                        "query": "sigma"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.6",
+                        "tie": "0.1",
+                        "query": "kappa"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.6",
+                        "tie": "0.1",
+                        "query": "zeta"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^0.4",
+                        "tie": "0.1",
+                        "query": "epsilon"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.4",
+                        "tie": "0.1",
+                        "query": "theta"
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^0.4",
+                        "tie": "0.1",
+                        "query": "lambda"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^3.0",
+                        "tie": "0.1",
+                        "query": "\"alpha beta\""
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^3.0",
+                        "tie": "0.1",
+                        "query": "\"beta gamma\""
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "edismax": {
+                        "qf": "body^2.5",
+                        "tie": "0.1",
+                        "query": "\"gamma delta\""
+                      }
+                    },
+                    {
+                      "edismax": {
+                        "qf": "body^2.5",
+                        "tie": "0.1",
+                        "query": "\"always alpha\""
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "bool": {
+                  "must": [
+                    {
+                      "lucene": {
+                        "query": "category:cat0"
+                      }
+                    }
+                  ],
+                  "should": [
+                    {
+                      "lucene": {
+                        "query": "num:[0 TO 3999]"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "lucene": {
+                        "query": "category:cat1"
+                      }
+                    },
+                    {
+                      "lucene": {
+                        "query": "category:cat2"
+                      }
+                    },
+                    {
+                      "lucene": {
+                        "query": "category:cat3"
+                      }
+                    },
+                    {
+                      "lucene": {
+                        "query": "category:cat4"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "lucene": {
+                  "query": "num:[4000 TO 7999]"
+                }
+              },
+              {
+                "lucene": {
+                  "query": "num:[8000 TO 11999]"
+                }
+              },
+              {
+                "lucene": {
+                  "query": "num:[12000 TO 15999]"
+                }
+              },
+              {
+                "lucene": {
+                  "query": "num:[16000 TO 19999]"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "edismax": {
+                  "qf": "title^1.5",
+                  "tie": "0.1",
+                  "query": "alpha"
+                }
+              },
+              {
+                "edismax": {
+                  "qf": "title^1.5",
+                  "tie": "0.1",
+                  "query": "beta"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "params": {
+    "rows": 10,
+    "fl": "id,score"
+  }
+}

@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+out/
+bin/
+
+.idea/
+*.iml
+*.iws
+*.ipr
+
+.DS_Store
+.vscode/
+
+examples/

@@ -1,0 +1,36 @@
+{
+  "query": {
+    "bool": {
+      "cache": "false",
+      "should": [
+        {
+          "tap": {
+            "tag": "content.alpha",
+            "query": "body:alpha"
+          }
+        },
+        {
+          "tap": {
+            "tag": "content.delta",
+            "query": "body:delta"
+          }
+        },
+        {
+          "tap": {
+            "tag": "noisy.debug",
+            "query": "body:always"
+          }
+        }
+      ]
+    }
+  },
+  "params": {
+    "rows": 5,
+    "clauseStats": true,
+    "clauseStats.tags": "content.**",
+    "clauseStats.collect": "count",
+    "clauseStats.sample": 0.1,
+    "clauseStats.exact": false,
+    "clauseStats.rollup": true
+  }
+}

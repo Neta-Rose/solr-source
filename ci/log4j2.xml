@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN" monitorInterval="30">
+  <Appenders>
+    <Console name="Console" target="SYSTEM_OUT">
+      <PatternLayout disableAnsi="false">
+        <Pattern>%d{HH:mm:ss.SSS} %highlight{%-5level}{FATAL=red blink, ERROR=red bold, WARN=yellow bold, INFO=green, DEBUG=cyan, TRACE=white} %style{%-35.35c{2}}{dim} %m%n%xThrowable</Pattern>
+      </PatternLayout>
+    </Console>
+
+    <RollingFile name="File"
+                 fileName="${sys:solr.log.dir}/solr.log"
+                 filePattern="${sys:solr.log.dir}/solr.log.%i">
+      <PatternLayout>
+        <Pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level %c{3} %m%n</Pattern>
+      </PatternLayout>
+      <Policies>
+        <SizeBasedTriggeringPolicy size="32MB"/>
+      </Policies>
+      <DefaultRolloverStrategy max="5"/>
+    </RollingFile>
+  </Appenders>
+
+  <Loggers>
+    <Logger name="org.eclipse.jetty"           level="WARN"  additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+    <Logger name="org.apache.zookeeper"         level="WARN"  additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+    <Logger name="org.apache.hadoop"            level="WARN"  additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+    <Logger name="org.apache.solr.common.cloud" level="WARN"  additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+    <Logger name="org.apache.solr"             level="INFO"  additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+    <Logger name="com.example.solr"            level="DEBUG" additivity="false"><AppenderRef ref="Console"/><AppenderRef ref="File"/></Logger>
+
+    <Root level="WARN">
+      <AppenderRef ref="Console"/>
+      <AppenderRef ref="File"/>
+    </Root>
+  </Loggers>
+</Configuration>

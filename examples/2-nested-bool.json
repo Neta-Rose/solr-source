@@ -1,0 +1,74 @@
+{
+  "query": {
+    "bool": {
+      "cache": "false",
+      "should": [
+        {
+          "bool": {
+            "should": [
+              {
+                "tap": {
+                  "tag": "content.phrase.exact",
+                  "query": "body:\"alpha beta\""
+                }
+              },
+              {
+                "tap": {
+                  "tag": "content.phrase.loose",
+                  "query": "body:(alpha AND beta)"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "tap": {
+                  "tag": "content.terms.common",
+                  "query": "body:alpha"
+                }
+              },
+              {
+                "tap": {
+                  "tag": "content.terms.rare",
+                  "collect": "count",
+                  "query": "body:delta"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "bool": {
+            "must": [
+              {
+                "tap": {
+                  "tag": "recency.window",
+                  "query": "num:[0 TO 9999]"
+                }
+              }
+            ],
+            "should": [
+              {
+                "tap": {
+                  "tag": "recency.boost",
+                  "query": "category:cat0"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "params": {
+    "rows": 3,
+    "fl": "id,score",
+    "clauseStats": true,
+    "clauseStats.tags": "content.**,recency.**",
+    "clauseStats.collect": "score",
+    "clauseStats.rollup": true
+  }
+}

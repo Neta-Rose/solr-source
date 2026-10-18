@@ -1,0 +1,35 @@
+{
+  "query": {
+    "bool": {
+      "cache": "false",
+      "should": [
+        {
+          "tap": {
+            "tag": "content.phrase",
+            "query": "body:\"alpha beta\""
+          }
+        },
+        {
+          "tap": {
+            "tag": "content.terms",
+            "collect": "count",
+            "query": "body:(alpha OR beta OR gamma)"
+          }
+        },
+        {
+          "tap": {
+            "tag": "recency",
+            "query": "num:[0 TO 3999]"
+          }
+        }
+      ]
+    }
+  },
+  "params": {
+    "rows": 5,
+    "fl": "id,score",
+    "clauseStats": true,
+    "clauseStats.tags": "content.**,recency",
+    "clauseStats.collect": "score"
+  }
+}
