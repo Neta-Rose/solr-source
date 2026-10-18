@@ -53,7 +53,7 @@ services:
     image: solr-plugins-dev:latest
     build:
       context: ..
-      dockerfile: ci/Dockerfile
+      dockerfile: docker/Dockerfile
     hostname: solr1
     tty: true
     ports:

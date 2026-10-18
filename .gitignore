@@ -8,8 +8,7 @@ bin/
 *.iml
 *.iws
 *.ipr
-
-.DS_Store
 .vscode/
+.DS_Store
 
 .examples/

@@ -1,136 +1,152 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.  See the NOTICE file distributed with
- * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to You under the Apache License, Version 2.0
- * (the "License"); you may not use this file except in compliance with
- * the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
 package com.example.solr.weaknot;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
-import java.io.IOException;
-import java.io.Reader;
-import java.util.function.Consumer;
+import java.util.List;
 import org.apache.lucene.analysis.Analyzer;
-import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.queries.spans.SpanMultiTermQueryWrapper;
 import org.apache.lucene.queries.spans.SpanNearQuery;
 import org.apache.lucene.queries.spans.SpanOrQuery;
 import org.apache.lucene.queries.spans.SpanQuery;
 import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.WildcardQuery;
-import org.apache.lucene.tests.analysis.CannedTokenStream;
-import org.apache.lucene.tests.analysis.Token;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-/**
- * Unit tests for {@link SpanPhraseBuilder} in isolation from Solr, using plain Lucene analyzers
- * (a real {@link StandardAnalyzer} for ordinary text, and {@link CannedTokenStream} to pin down
- * exactly how synonym positions and position-increment gaps are translated into spans).
- */
-public class SpanPhraseBuilderTest {
+class SpanPhraseBuilderTest {
 
   private static final String FIELD = "content";
 
-  @Test
-  public void testSingleWordBuildsSpanTermQuery() throws IOException {
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "iron", 0, null, new StandardAnalyzer());
-    assertTrue(span instanceof SpanTermQuery);
-    assertEquals("iron", ((SpanTermQuery) span).getTerm().text());
+  private static SpanPhraseBuilder standard(int slop) {
+    Analyzer analyzer = new StandardAnalyzer();
+    return new SpanPhraseBuilder(FIELD, analyzer, word -> analyzer.normalize(FIELD, word), slop);
+  }
+
+  private static SpanPhraseBuilder canned(Token... tokens) {
+    Analyzer analyzer =
+        new Analyzer() {
+          @Override
+          protected TokenStreamComponents createComponents(String fieldName) {
+            return new TokenStreamComponents(new CannedTokenizer(List.of(tokens)));
+          }
+        };
+    return new SpanPhraseBuilder(FIELD, analyzer, word -> analyzer.normalize(FIELD, word), 0);
   }
 
   @Test
-  public void testTwoWordPhraseBuildsOrderedSpanNear() throws IOException {
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "iron man", 2, null, new StandardAnalyzer());
-    assertTrue(span instanceof SpanNearQuery);
-    SpanNearQuery near = (SpanNearQuery) span;
-    assertTrue("phrase words must stay in order", near.isInOrder());
-    assertEquals(2, near.getSlop());
-    assertEquals(2, near.getClauses().length);
-    assertEquals("iron", ((SpanTermQuery) near.getClauses()[0]).getTerm().text());
-    assertEquals("man", ((SpanTermQuery) near.getClauses()[1]).getTerm().text());
+  void singleWordBecomesSpanTerm() {
+    assertThat(standard(0).build("Iron"))
+        .get()
+        .isInstanceOfSatisfying(
+            SpanTermQuery.class, term -> assertThat(term.getTerm().text()).isEqualTo("iron"));
   }
 
   @Test
-  public void testWildcardWordNormalizesAndWrapsInSpanMultiTermQuery() throws IOException {
-    // fieldType=null: falls back to Analyzer#normalize, still applying the analyzer's lowercasing
-    // (StandardAnalyzer's LowerCaseFilter is a MultiTermAwareComponent), exactly the case
-    // exercised when a field type isn't a Solr TextField.
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "M?N", 0, null, new StandardAnalyzer());
-    assertTrue(span instanceof SpanMultiTermQueryWrapper);
-    WildcardQuery wildcard = (WildcardQuery) ((SpanMultiTermQueryWrapper<?>) span).getWrappedQuery();
-    assertEquals("m?n", wildcard.getTerm().text());
+  void phraseBecomesOrderedSpanNearWithTheRequestedSlop() {
+    assertThat(standard(2).build("iron man"))
+        .get()
+        .isInstanceOfSatisfying(
+            SpanNearQuery.class,
+            near -> {
+              assertThat(near.isInOrder()).isTrue();
+              assertThat(near.getSlop()).isEqualTo(2);
+              assertThat(near.getClauses())
+                  .extracting(clause -> ((SpanTermQuery) clause).getTerm().text())
+                  .containsExactly("iron", "man");
+            });
   }
 
   @Test
-  public void testMixedLiteralAndWildcardWordsInOnePhrase() throws IOException {
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "iron m?n", 0, null, new StandardAnalyzer());
-    assertTrue(span instanceof SpanNearQuery);
-    SpanQuery[] clauses = ((SpanNearQuery) span).getClauses();
-    assertEquals(2, clauses.length);
-    assertTrue(clauses[0] instanceof SpanTermQuery);
-    assertTrue(clauses[1] instanceof SpanMultiTermQueryWrapper);
+  void wildcardWordSkipsTokenizationButIsNormalized() {
+    assertThat(standard(0).build("M?N"))
+        .get()
+        .isInstanceOfSatisfying(
+            SpanMultiTermQueryWrapper.class,
+            wrapper ->
+                assertThat(((WildcardQuery) wrapper.getWrappedQuery()).getTerm().text())
+                    .isEqualTo("m?n"));
   }
 
   @Test
-  public void testBlankTextBuildsNothing() throws IOException {
-    assertNull(SpanPhraseBuilder.build(FIELD, "   ", 0, null, new StandardAnalyzer()));
+  void literalAndWildcardWordsMixInOnePhrase() {
+    assertThat(standard(0).build("iron m*"))
+        .get()
+        .isInstanceOfSatisfying(
+            SpanNearQuery.class,
+            near ->
+                assertThat(near.getClauses())
+                    .hasExactlyElementsOfTypes(
+                        SpanTermQuery.class, SpanMultiTermQueryWrapper.class));
   }
 
-  /** Two tokens sharing a position (a synonym expansion) collapse into a SpanOrQuery. */
+  @ParameterizedTest
+  @ValueSource(strings = {"", "   ", "\t\n"})
+  void blankTextBuildsNothing(String text) {
+    assertThat(standard(0).build(text)).isEmpty();
+  }
+
   @Test
-  public void testSynonymPositionCollapsesToSpanOr() throws IOException {
-    Token iron = new Token("iron", 0, 4);
-    iron.setPositionIncrement(1);
-    Token ferrous = new Token("ferrous", 0, 4);
-    ferrous.setPositionIncrement(0); // same position as "iron"
+  void tokensSharingAPositionCollapseIntoSpanOr() {
+    SpanQuery span =
+        canned(new Token("iron", 1), new Token("ferrous", 0)).build("iron").orElseThrow();
 
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "iron", 0, null, canned(iron, ferrous));
-    assertTrue(span instanceof SpanOrQuery);
-    SpanQuery[] clauses = ((SpanOrQuery) span).getClauses();
-    assertEquals(2, clauses.length);
-    assertEquals("iron", ((SpanTermQuery) clauses[0]).getTerm().text());
-    assertEquals("ferrous", ((SpanTermQuery) clauses[1]).getTerm().text());
+    assertThat(span)
+        .isInstanceOfSatisfying(
+            SpanOrQuery.class,
+            or ->
+                assertThat(or.getClauses())
+                    .extracting(clause -> ((SpanTermQuery) clause).getTerm().text())
+                    .containsExactly("iron", "ferrous"));
   }
 
-  /** A word whose analysis leaves a position gap threads that gap through SpanNearQuery#addGap. */
   @Test
-  public void testPositionGapBecomesSpanNearGapClause() throws IOException {
-    Token first = new Token("iron", 0, 4);
-    first.setPositionIncrement(1);
-    Token second = new Token("clad", 5, 9);
-    second.setPositionIncrement(3); // two positions were skipped
+  void positionGapWithinAWordBecomesAGapClause() {
+    SpanQuery span =
+        canned(new Token("iron", 1), new Token("clad", 3)).build("ironclad").orElseThrow();
 
-    SpanQuery span = SpanPhraseBuilder.build(FIELD, "ironclad", 0, null, canned(first, second));
-    assertTrue(span instanceof SpanNearQuery);
-    SpanNearQuery near = (SpanNearQuery) span;
-    // clauses: [iron, <gap>, clad] -- the gap is itself a clause. SpanNearQuery's gap-clause type
-    // is package-private, so it's identified by runtime class name rather than an instanceof.
-    assertEquals(3, near.getClauses().length);
-    assertEquals("SpanGapQuery", near.getClauses()[1].getClass().getSimpleName());
+    assertThat(span)
+        .isInstanceOfSatisfying(
+            SpanNearQuery.class,
+            near -> {
+              assertThat(near.getClauses()).hasSize(3);
+              assertThat(near.getClauses()[1].getClass().getSimpleName()).isEqualTo("SpanGapQuery");
+            });
   }
 
-  private static Analyzer canned(Token... tokens) {
-    return new Analyzer() {
-      @Override
-      protected TokenStreamComponents createComponents(String fieldName) {
-        Consumer<Reader> noopSource = reader -> {};
-        TokenStream sink = new CannedTokenStream(tokens);
-        return new TokenStreamComponents(noopSource, sink);
+  private record Token(String term, int positionIncrement) {}
+
+  private static final class CannedTokenizer extends Tokenizer {
+    private final List<Token> tokens;
+    private final CharTermAttribute term = addAttribute(CharTermAttribute.class);
+    private final PositionIncrementAttribute increment =
+        addAttribute(PositionIncrementAttribute.class);
+    private int next;
+
+    CannedTokenizer(List<Token> tokens) {
+      this.tokens = tokens;
+    }
+
+    @Override
+    public boolean incrementToken() {
+      if (next == tokens.size()) {
+        return false;
       }
-    };
+      clearAttributes();
+      Token token = tokens.get(next++);
+      term.append(token.term());
+      increment.setPositionIncrement(token.positionIncrement());
+      return true;
+    }
+
+    @Override
+    public void reset() throws java.io.IOException {
+      super.reset();
+      next = 0;
+    }
   }
 }

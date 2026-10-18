@@ -8,25 +8,17 @@
 
   <fieldType name="text_general" class="solr.TextField" positionIncrementGap="100">
     <analyzer>
-      <tokenizer class="com.example.solr.WhitespaceHybridTokenizerFactory"/>
+      <tokenizer class="com.example.solr.tokenizers.WhitespaceHybridTokenizerFactory"/>
       <filter class="solr.LowerCaseFilterFactory"/>
-    </analyzer>
-  </fieldType>
-
-  <fieldType name="text_upper_mock" class="solr.TextField" positionIncrementGap="100">
-    <analyzer>
-      <tokenizer class="com.example.solr.WhitespaceHybridTokenizerFactory"/>
-      <filter class="com.example.solr.tokenfilters.UppercaseMockFilterFactory"/>
     </analyzer>
   </fieldType>
 
   <field name="_version_" type="long"           indexed="true"  stored="true"/>
   <field name="id"        type="string"          indexed="true"  stored="true" required="true"/>
-  <field name="title"     type="text_upper_mock" indexed="true"  stored="true"/>
-  <field name="content"   type="text_upper_mock" indexed="true"  stored="true"/>
+  <field name="title"     type="text_general"    indexed="true"  stored="true"/>
+  <field name="content"   type="text_general"    indexed="true"  stored="true"/>
   <field name="_text_"    type="text_general"    indexed="true"  stored="false" multiValued="true"/>
 
-  <!-- Plain lowercased text, so clause-stats demo queries read the way they are written. -->
   <field name="body"      type="text_general"    indexed="true"  stored="true"/>
   <field name="category"  type="string"          indexed="true"  stored="true" docValues="true"/>
   <field name="num"       type="long"            indexed="true"  stored="true"/>

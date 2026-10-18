@@ -1,0 +1,23 @@
+[versions]
+java = "21"
+solr = "10.0.0"
+lucene = "10.3.2"
+junit = "5.14.4"
+assertj = "3.27.7"
+jqwik = "1.10.2"
+asm = "9.11.1"
+googleJavaFormat = "1.35.0"
+errorprone = "2.50.0"
+
+[libraries]
+solr-core = { module = "org.apache.solr:solr-core", version.ref = "solr" }
+solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr" }
+lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
+asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
+errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }
+
+spotless-gradle-plugin = { module = "com.diffplug.spotless:spotless-plugin-gradle", version = "8.10.4" }
+errorprone-gradle-plugin = { module = "net.ltgt.gradle:gradle-errorprone-plugin", version = "5.1.1" }
