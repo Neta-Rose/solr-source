@@ -58,8 +58,8 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 ### Flow
 
 ```
-prepare()            parse params; RequestSupport decides whether the first scoring pass is complete;
-                     install ClauseStatsContext; force GET_SCORES and exhaustive collection
+prepare()            parse params; RequestSupport declines post-filtered requests;
+                     install ClauseStatsContext; add the ScoreEveryMatch post filter (exact mode)
 TapQuery.createWeight -> TapWeight -> TapScorerSupplier -> ScoringTapScorer / CountingTapScorer
                      each clause gets its own ClauseAccumulator; one LeafAccumulator per segment
 process()            snapshot -> ShardStats (raw sums)
@@ -95,10 +95,16 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
   a sorted page, `expand`, explain and highlighting all create later weights and get the plain
   inner weight, so nothing is counted twice. Non-scoring weights are recorded, and a
   `tag_in_non_scoring_context` warning is emitted only for clauses never scored at all.
-- **Exact or declined.** The first pass scores every match only when the primary sort is
-  relevance and no post filter reshapes the result set. `RequestSupport` checks both; otherwise
-  the request reports no tags and one `unsupported_request:<reason>`. A field-first sort lets
-  Lucene skip scoring documents that cannot compete on the field, so counts would be partial.
+- **Every match scored once, whatever the sort.** Taps observe a clause only when it is scored,
+  and with a field sort Lucene scores only documents that can still compete on the field.
+  `ScoreEveryMatch` is a pass-through post filter whose collector asks for `ScoreMode.COMPLETE`,
+  computes each matching document's score once and hands that value to the collectors behind it.
+  It also counts `matchedDocs` itself (first pass only), independent of which result structures
+  Solr populates. Nothing else is forced: no `GET_SCORES` (which made Solr re-score the returned
+  page) and no `needDocSet` bitset, so the cost of stats on any sort is one score per match, the
+  same work a relevance-sorted search already does.
+- **Exact or declined.** A post filter such as `{!collapse}` reshapes the result set after
+  scoring, so such requests report no tags and `unsupported_request:post_filter`.
 - **Raw sums on the wire, derivation once.** Shards send `docCount`, `scoreSum`, `scoreSumSq`,
   `scoreMax`, `matchedDocs`, `exact`. Shares, means, stddev and rollup are computed
   only in `ClauseStatsReport`, for single-node and distributed requests alike: percentages do not
@@ -112,9 +118,10 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
 
 | Hazard | Handling |
 |---|---|
-| Block-max WAND skips scoring non-competitive documents | `exact=true`: `prepare` forces exhaustive collection; `createWeight` throws 500 if a pruning `ScoreMode` still arrives; `setMinCompetitiveScore`/`setTopLevelScoringClause` are swallowed. `exact=false`: hints pass through, `counts_are_lower_bounds`. |
+| Block-max WAND skips scoring non-competitive documents | `exact=true`: the `ScoreEveryMatch` collector makes collection exhaustive; `createWeight` throws 500 if a pruning `ScoreMode` still arrives; `setMinCompetitiveScore`/`setTopLevelScoringClause` are swallowed. `exact=false`: no collector, hints pass through, `counts_are_lower_bounds`. |
 | Later passes in one request (grouping, page score filling, `expand`, explain) | Only the first scoring pass is instrumented. |
-| Field-first sort, post filters | `unsupported_request:<reason>`, no tags. |
+| Field sorts score only competitive documents | `ScoreEveryMatch` scores every match once in the main pass. |
+| Post filters (`{!collapse}`) | `unsupported_request:post_filter`, no tags. |
 | `fq`, `filter`, `must_not` clauses are never scored | Untapped, `tag_in_non_scoring_context:<tag>`. |
 | `timeAllowed` or another limit cut the search short | `partial_results`. |
 | A shard sends a malformed payload | Unknown collect modes decode as count-only; non-statistics payloads are ignored. |
@@ -147,8 +154,7 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
 - No sole-match statistic ("documents matched only by this clause"). The bulk `BooleanScorer`
   visits clauses window by window, so a streaming counter cannot know a document's other clauses.
   It would need per-segment bitsets.
-- Requests sorted by a field first, or using post filters such as `{!collapse}`, are declined
-  rather than counted.
+- Requests using post filters such as `{!collapse}` are declined rather than counted.
 
 ## weak-not-query-parser
 

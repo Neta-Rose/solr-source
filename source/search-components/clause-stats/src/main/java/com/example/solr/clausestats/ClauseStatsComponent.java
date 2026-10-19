@@ -1,6 +1,9 @@
 package com.example.solr.clausestats;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import org.apache.lucene.search.Query;
 import org.apache.solr.common.params.ShardParams;
 import org.apache.solr.core.PluginInfo;
 import org.apache.solr.handler.component.ResponseBuilder;
@@ -9,7 +12,6 @@ import org.apache.solr.handler.component.ShardRequest;
 import org.apache.solr.handler.component.ShardResponse;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.response.SolrQueryResponse;
-import org.apache.solr.search.SolrIndexSearcher;
 import org.apache.solr.search.stats.LocalStatsCache;
 import org.apache.solr.search.stats.StatsCache;
 
@@ -29,11 +31,10 @@ public final class ClauseStatsComponent extends SearchComponent {
     ClauseStatsParams params = ClauseStatsParams.parse(rb.req.getParams());
     Optional<String> unsupported = RequestSupport.unsupportedReason(rb);
     new ClauseStatsContext(params, unsupported).installOn(rb.req);
-    if (unsupported.isEmpty()) {
-      rb.setFieldFlags(rb.getFieldFlags() | SolrIndexSearcher.GET_SCORES);
-    }
-    if (params.exact()) {
-      rb.setNeedDocSet(true);
+    if (unsupported.isEmpty() && params.exact()) {
+      List<Query> filters = new ArrayList<>(Optional.ofNullable(rb.getFilters()).orElse(List.of()));
+      filters.add(ScoreEveryMatch.INSTANCE);
+      rb.setFilters(filters);
     }
   }
 
@@ -45,7 +46,8 @@ public final class ClauseStatsComponent extends SearchComponent {
               if (SolrQueryResponse.isPartialResults(rb.rsp.getResponseHeader())) {
                 context.warn(Warnings.PARTIAL_RESULTS);
               }
-              ShardStats stats = context.snapshot(matchedDocs(rb));
+              ShardStats stats =
+                  context.snapshot(context.matched().orElseGet(() -> matchedDocs(rb)));
               rb.rsp.add(
                   SECTION,
                   rb.req.getParams().getBool(ShardParams.IS_SHARD, false)

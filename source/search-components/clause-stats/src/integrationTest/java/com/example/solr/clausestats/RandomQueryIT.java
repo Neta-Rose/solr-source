@@ -50,6 +50,8 @@ class RandomQueryIT {
           new String[] {"rows", "10"},
           new String[] {"rows", "0"},
           new String[] {"rows", "10", "sort", "score desc, id asc"},
+          new String[] {"rows", "10", "sort", "num desc", "fl", "id,score"},
+          new String[] {"rows", "10", "sort", "id asc, score desc"},
           new String[] {"rows", "5", "start", "50"},
           new String[] {"rows", "10", "multiThreaded", "true"},
           new String[] {"rows", "10", "fq", "category:(cat0 OR cat2 OR cat4)"});

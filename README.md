@@ -139,13 +139,15 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 |---|---|
 | `counts_are_lower_bounds` | Some shard ran with `exact=false`. |
 | `partial_results` | Some shard hit `timeAllowed` or another limit; counts cover only what was searched. |
-| `unsupported_request:<reason>` | Counts would be incomplete, so none are reported. `sort`: the primary sort is not `score` (Lucene skips scoring documents that cannot compete on the field). `post_filter`: a post filter such as `{!collapse}` changes the result set after scoring. |
+| `unsupported_request:post_filter` | A post filter such as `{!collapse}` reshapes the result set after scoring, so counts would describe documents that are not in the results; none are reported. |
 | `scores_not_comparable_across_shards` | Several shards without a global `statsCache`; all score fields dropped. |
 | `no_clauses_instrumented_possible_cache_hit` | No tags despite matches, usually a `queryResultCache` hit (use `cache=false`). |
 | `tag_in_non_scoring_context:<tag>` | The clause is never scored: it sits in an `fq`, `filter` or `must_not`. |
 
-Grouping, `cursorMark`, highlighting, `debugQuery`, `expand`, `multiThreaded` and
-`timeAllowed` are all supported: only the first, complete scoring pass of a request is counted.
+Any sort (relevance or fields), grouping, `cursorMark`, highlighting, `debugQuery`, `expand`,
+`multiThreaded` and `timeAllowed` are supported. Every match is scored exactly once in the main
+search and only that pass is counted, so a field-sorted request with stats on costs what a
+relevance-sorted one costs anyway.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 

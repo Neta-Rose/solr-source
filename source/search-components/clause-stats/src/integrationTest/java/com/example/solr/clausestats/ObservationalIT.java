@@ -65,6 +65,16 @@ class ObservationalIT {
     assertThat(ranking(instrumented)).hasSize(25).isEqualTo(ranking(BOOSTED_DISJUNCTION));
   }
 
+  @ParameterizedTest(name = "sort={0}")
+  @CsvSource({"'num desc'", "'num asc, score desc'"})
+  void fieldSortedResultsAndScoresAreIdenticalWithInstrumentation(String sort) {
+    ModifiableSolrParams plain = new ModifiableSolrParams(BOOSTED_DISJUNCTION).set("sort", sort);
+
+    assertThat(ranking(new ModifiableSolrParams(plain).set(ClauseStatsParams.ENABLE, true)))
+        .hasSize(25)
+        .isEqualTo(ranking(plain));
+  }
+
   @Test
   void theTapWrapperIsInvisibleToScoring() {
     ModifiableSolrParams plain =

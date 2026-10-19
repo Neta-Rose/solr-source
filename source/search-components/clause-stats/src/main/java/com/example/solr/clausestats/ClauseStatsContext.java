@@ -4,10 +4,12 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.request.SolrRequestInfo;
@@ -26,6 +28,7 @@ final class ClauseStatsContext {
   private final Map<TapQuery, ClauseAccumulator> instrumented = new ConcurrentHashMap<>();
   private final Set<TapQuery> unscored = ConcurrentHashMap.newKeySet();
   private final Set<String> warnings = ConcurrentHashMap.newKeySet();
+  private final AtomicLong matched = new AtomicLong(-1);
 
   ClauseStatsContext(ClauseStatsParams params, Optional<String> unsupportedReason) {
     this.params = params;
@@ -62,6 +65,15 @@ final class ClauseStatsContext {
 
   void unscored(TapQuery clause) {
     unscored.add(clause);
+  }
+
+  void matched(long count) {
+    matched.compareAndSet(-1, count);
+  }
+
+  OptionalLong matched() {
+    long count = matched.get();
+    return count < 0 ? OptionalLong.empty() : OptionalLong.of(count);
   }
 
   void warn(String code) {

@@ -142,14 +142,10 @@ class FacetOracleIT {
     assertMatchesFacets(terms("alpha", "beta"), "rows", "10", "fq", "category:cat0");
   }
 
-  @ParameterizedTest(name = "fl={0}")
-  @ValueSource(strings = {"id", "id,score"})
-  void aPureFieldSortDeclinesRatherThanDoubleCounting(String fl) {
-    ClauseStatsResponse stats =
-        tapped(disjunction(terms("beta"), "rows", "10", "sort", "num asc", "fl", fl));
-
-    assertThat(stats.tags()).isEmpty();
-    assertThat(stats.warnings()).containsExactly("unsupported_request:sort");
+  @ParameterizedTest(name = "sort={0}")
+  @ValueSource(strings = {"num asc", "num desc, id asc", "id asc"})
+  void fieldSortsCountExactly(String sort) {
+    assertMatchesFacets(terms("alpha", "beta"), "rows", "10", "sort", sort, "fl", "id,score");
   }
 
   @Test

@@ -97,12 +97,13 @@ class DistributedIT {
   }
 
   @Test
-  void aPureFieldSortDeclinesOnEveryShard() {
+  void fieldSortsAreExactAcrossShards() {
     ClauseStatsResponse cloud =
         stats(CLOUD, query("rows", "10", "sort", "id asc", "fl", "id,score"));
 
-    assertThat(cloud.tags()).isEmpty();
-    assertThat(cloud.warnings()).containsExactly("unsupported_request:sort");
+    assertThat(cloud.warnings()).isEmpty();
+    assertThat(cloud.docCount("content.alpha")).isEqualTo(Corpus.matching(CORPUS, 2));
+    assertThat(cloud.docCount("delta")).isEqualTo(Corpus.matching(CORPUS, 7));
   }
 
   private static long countOfNeither() {

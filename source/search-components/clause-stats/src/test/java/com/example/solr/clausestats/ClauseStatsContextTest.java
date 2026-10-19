@@ -66,10 +66,10 @@ class ClauseStatsContextTest {
 
   @Test
   void anUnsupportedRequestObservesNothingAndSaysWhy() {
-    ClauseStatsContext context = context(Optional.of(RequestSupport.SORT));
+    ClauseStatsContext context = context(Optional.of(RequestSupport.POST_FILTER));
 
     assertThat(context.observes(tap("a", "alpha"))).isFalse();
-    assertThat(context.snapshot(10).warnings()).containsExactly("unsupported_request:sort");
+    assertThat(context.snapshot(10).warnings()).containsExactly("unsupported_request:post_filter");
   }
 
   @Test
