@@ -16,7 +16,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - run: ./gradlew build -Pversion="${GITHUB_REF_NAME#v}"
       - run: cd build/jars && sha256sum *.jar > SHA256SUMS
       - uses: softprops/action-gh-release@v2
