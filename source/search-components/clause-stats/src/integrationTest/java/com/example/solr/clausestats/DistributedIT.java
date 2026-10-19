@@ -97,25 +97,12 @@ class DistributedIT {
   }
 
   @Test
-  void samplingEstimatesHoldAcrossShards() {
-    ClauseStatsResponse cloud = stats(CLOUD, query("rows", "10", ClauseStatsParams.SAMPLE, "0.2"));
-    double trueShare = Corpus.matching(CORPUS, 2) / (double) (CORPUS - countOfNeither());
-
-    assertThat(cloud.total("sampled")).isEqualTo(true);
-    assertThat(cloud.number("content.alpha", "docShare")).isCloseTo(trueShare, within(0.05));
-  }
-
-  @Test
   void aPureFieldSortDeclinesOnEveryShard() {
     ClauseStatsResponse cloud =
         stats(CLOUD, query("rows", "10", "sort", "id asc", "fl", "id,score"));
 
     assertThat(cloud.tags()).isEmpty();
-    assertThat(cloud.warnings())
-        .containsExactly(
-            "tag_in_non_scoring_context:content.alpha",
-            "tag_in_non_scoring_context:content.beta",
-            "tag_in_non_scoring_context:delta");
+    assertThat(cloud.warnings()).containsExactly("unsupported_request:sort");
   }
 
   private static long countOfNeither() {

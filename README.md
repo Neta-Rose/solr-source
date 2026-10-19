@@ -25,8 +25,19 @@ make down           # stop (make clean also drops volumes and build output)
 | `./gradlew integrationTest` | Embedded Solr core and in-process 2-shard SolrCloud tests. |
 | `./gradlew :deployment-tests:test` | Boots every config set under `configs/` against the built jars. |
 | `./gradlew spotlessApply` | Formats Java with google-java-format. `check` fails on drift. |
-| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`. |
+| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`, nothing else. |
+| `./gradlew :clause-stats:jmh` | JMH benchmark of tap overhead; report in `build/results/jmh/`. |
 | `make configs CONFIGSETS="conf1"` | Re-upload config sets to ZooKeeper without restarting. |
+
+The compose stack is a development environment (open ZooKeeper ACLs, no TLS or auth); production
+clusters take the jars from a release.
+
+### Releasing
+
+The version lives in `gradle.properties`. Pushing a tag `vX.Y.Z` builds and tests that commit and
+publishes `build/jars/*.jar` with a `SHA256SUMS` file as a GitHub Release. Jars are reproducible:
+the same commit always yields byte-identical jars. Dependabot proposes dependency and action
+updates weekly.
 
 Compose profiles: `docker compose -f compose/docker-compose.yaml --profile multi up -d` adds
 `solr2`/`solr3`, `--profile coordinator` adds a coordinator-only node on port 8986.
@@ -38,6 +49,7 @@ source/<kind>/<module>/       one Gradle project per plugin (auto-discovered)
   src/main/                   plugin code; META-INF/services for analysis SPI names
   src/test/                   unit tests, no Solr core
   src/integrationTest/        tests against a real Solr; resources hold the test config set
+  src/jmh/                    benchmarks, where a module has them
 test-support/                 JUnit 5 fixtures: EmbeddedSolr(Extension), SolrCloudExtension
 deployment-tests/             loads every configs/* config set with all plugins
 build-logic/                  convention plugins: java-conventions, solr-plugin
@@ -95,7 +107,6 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 | `clauseStats` | `false` | Master switch. Off, every `{!tap}` returns the inner weight itself: zero cost. |
 | `clauseStats.collect` | `score` | `count`, or `score` (count + sum, sum of squares, max). |
 | `clauseStats.tags` | `*` | CSV of `tag` (exact), `group.*` (children only), `group.**` (group and children), `*`. |
-| `clauseStats.sample` | `1.0` | Fraction of documents tapped, in (0, 1] at 0.0001 resolution. Same documents for every clause. |
 | `clauseStats.exact` | `true` | Forces exhaustive scoring so counts are exact; `false` allows pruning (lower bounds). |
 | `clauseStats.rollup` | `true` | Include the dotted-prefix `rollup` section. |
 
@@ -103,7 +114,7 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 
 ```json
 {
-  "totals": {"matchedDocs": 30, "scoreSum": 12.4, "shards": 1, "exact": true, "sampleRate": 1.0, "sampled": false},
+  "totals": {"matchedDocs": 30, "scoreSum": 12.4, "shards": 1, "exact": true},
   "tags": {
     "content.phrase": {"collected": "score", "basis": "score", "docCount": 15, "docShare": 0.5,
                        "scoreSum": 9.1, "scoreShare": 0.73, "scoreMax": 0.7, "scoreMean": 0.61, "scoreStddev": 0.04},
@@ -114,11 +125,12 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 }
 ```
 
-- `docCount`: documents in the result set whose score this clause contributed to. Clauses sharing
-  a tag are summed. Extrapolated when sampling. `docShare = docCount / matchedDocs`, and shares
-  can sum to more than 1 because a document can match several clauses.
+- `docCount`: documents in the result set whose score this clause contributed to. Distinct
+  clauses sharing a tag are summed; an identical clause repeated in one query counts once.
+  `docShare = docCount / matchedDocs`, and shares can sum to more than 1 because a document can
+  match several clauses.
 - Score fields appear only when `collected` is `score`. A tag reports `count` if any clause or
-  shard behind it collected counts only. `scoreMax` is never extrapolated.
+  shard behind it collected counts only.
 - `rollup.<group>` sums every tag equal to or below `group`. `docCountSum` adds per-clause
   counts; it is not a distinct-document count.
 - `warnings` are stable codes:
@@ -126,9 +138,14 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 | Code | Meaning |
 |---|---|
 | `counts_are_lower_bounds` | Some shard ran with `exact=false`. |
+| `partial_results` | Some shard hit `timeAllowed` or another limit; counts cover only what was searched. |
+| `unsupported_request:<reason>` | Counts would be incomplete, so none are reported. `sort`: the primary sort is not `score` (Lucene skips scoring documents that cannot compete on the field). `post_filter`: a post filter such as `{!collapse}` changes the result set after scoring. |
 | `scores_not_comparable_across_shards` | Several shards without a global `statsCache`; all score fields dropped. |
 | `no_clauses_instrumented_possible_cache_hit` | No tags despite matches, usually a `queryResultCache` hit (use `cache=false`). |
-| `tag_in_non_scoring_context:<tag>` | The tag is never scored: in an `fq`/`filter()`, or under a pure field sort. |
+| `tag_in_non_scoring_context:<tag>` | The clause is never scored: it sits in an `fq`, `filter` or `must_not`. |
+
+Grouping, `cursorMark`, highlighting, `debugQuery`, `expand`, `multiThreaded` and
+`timeAllowed` are all supported: only the first, complete scoring pass of a request is counted.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 
@@ -148,8 +165,10 @@ q={!weakNot f=content not="iron man" not="white iron" before=1 after=0 slop=0}ir
 | `before`, `after` | Also drop include occurrences up to N positions before/after an exclusion. |
 | `slop` | Phrase slop for the include text and every exclusion. |
 
-Text is analyzed with the field's query analyzer. If the include text analyzes to nothing, the
-query matches nothing; unknown fields and negative distances are 400s.
+Text is analyzed with the field's query analyzer, and words it removes (stopwords) keep their
+position, as in Solr's phrase queries: `not="man of steel"` matches "man of steel", not "man
+steel". If the include text analyzes to nothing, the query matches nothing. Unknown fields,
+negative distances and wildcards expanding past `maxBooleanClauses` are 400s.
 
 ## `whitespace-hybrid-tokenizer`
 

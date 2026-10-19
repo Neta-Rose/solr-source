@@ -61,7 +61,9 @@ final class ShardStatsCodec {
 
   private static TagTotals decodeTag(NamedList<Object> tag) {
     return new TagTotals(
-        CollectMode.parse(String.valueOf(tag.get("collected"))),
+        CollectMode.SCORE.wireName().equals(tag.get("collected"))
+            ? CollectMode.SCORE
+            : CollectMode.COUNT,
         longOf(tag.get("docCount")),
         doubleOf(tag.get("scoreSum")),
         doubleOf(tag.get("scoreSumSq")),

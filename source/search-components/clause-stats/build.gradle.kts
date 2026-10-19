@@ -1,5 +1,6 @@
 plugins {
     id("solr-plugin")
+    id("solr-benchmarks")
 }
 
 dependencies {

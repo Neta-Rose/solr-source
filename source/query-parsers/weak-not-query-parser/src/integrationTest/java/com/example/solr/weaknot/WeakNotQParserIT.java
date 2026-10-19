@@ -3,11 +3,13 @@ package com.example.solr.weaknot;
 import static com.example.solr.testing.Documents.doc;
 import static com.example.solr.testing.Params.params;
 import static com.example.solr.testing.Responses.ids;
+import static com.example.solr.testing.Responses.numFound;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.example.solr.testing.EmbeddedSolrExtension;
 import java.util.List;
+import java.util.stream.IntStream;
 import org.apache.solr.common.SolrException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -23,6 +25,15 @@ class WeakNotQParserIT {
 
   @BeforeAll
   static void index() {
+    SOLR.index(
+        IntStream.range(0, 1_500)
+            .mapToObj(i -> doc("id", "many" + i, "group", "many", "content", "iron w" + i))
+            .toList());
+    SOLR.index(
+        List.of(
+            doc("id", "90", "group", "stop", "content_stop", "man of steel flies"),
+            doc("id", "91", "group", "stop", "content_stop", "man steel"),
+            doc("id", "92", "group", "stop", "content_stop", "man of steel and a man")));
     SOLR.index(
         List.of(
             doc("id", "1", "group", "core", "content", "iron man is best"),
@@ -129,5 +140,36 @@ class WeakNotQParserIT {
         .isInstanceOfSatisfying(
             SolrException.class,
             e -> assertThat(e.code()).isEqualTo(SolrException.ErrorCode.BAD_REQUEST.code));
+  }
+
+  @Test
+  void stopwordsInsideAPhraseKeepTheirPosition() {
+    assertThat(search("{!weakNot f=content_stop}man of steel", "stop")).containsExactly("90", "92");
+  }
+
+  @Test
+  void stopwordsInsideAnExclusionKeepTheirPosition() {
+    assertThat(search("{!weakNot f=content_stop not='man of steel'}man", "stop"))
+        .containsExactly("91", "92");
+  }
+
+  @Test
+  void aWildcardWithinTheClauseLimitIsExpanded() {
+    assertThat(
+            numFound(
+                SOLR.query(
+                    params("q", "{!weakNot f=content not='iron w1*'}iron", "fq", "group:many"))))
+        .isEqualTo(1_500 - 611);
+  }
+
+  @Test
+  void aWildcardBeyondTheClauseLimitIsABadRequest() {
+    assertThatThrownBy(() -> SOLR.query(params("q", "{!weakNot f=content not='iron w*'}iron")))
+        .isInstanceOfSatisfying(
+            SolrException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(SolrException.ErrorCode.BAD_REQUEST.code);
+              assertThat(e.getMessage()).contains("wildcards expand to more than 1024 terms");
+            });
   }
 }

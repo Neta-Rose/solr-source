@@ -10,9 +10,8 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation(project(":test-support"))
     testImplementation(libs.assertj.core)
-    rootDir.resolve("source").walkTopDown()
-        .filter { it.resolve("build.gradle.kts").isFile }
-        .forEach { testRuntimeOnly(project(":${it.name}")) }
+    @Suppress("UNCHECKED_CAST")
+    (gradle.extra["pluginProjects"] as List<String>).forEach { testRuntimeOnly(project(it)) }
 }
 
 tasks.test {

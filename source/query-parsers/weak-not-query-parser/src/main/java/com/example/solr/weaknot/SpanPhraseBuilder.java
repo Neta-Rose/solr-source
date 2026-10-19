@@ -3,10 +3,12 @@ package com.example.solr.weaknot;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
@@ -54,18 +56,24 @@ final class SpanPhraseBuilder {
   }
 
   Optional<SpanQuery> build(String text) {
-    List<SpanQuery> words =
-        WHITESPACE
-            .splitAsStream(text.strip())
-            .filter(word -> !word.isEmpty())
-            .map(this::word)
-            .flatMap(Optional::stream)
-            .toList();
-    return words.isEmpty() ? Optional.empty() : Optional.of(ordered(words, slop));
+    List<Word> words =
+        WHITESPACE.splitAsStream(text.strip()).filter(w -> !w.isEmpty()).map(this::word).toList();
+    List<Gapped> clauses = new ArrayList<>();
+    int pendingGap = 0;
+    for (Word word : words) {
+      if (word.span().isPresent()) {
+        int gap = clauses.isEmpty() ? 0 : pendingGap + word.leadingGap();
+        clauses.add(new Gapped(gap, word.span().get()));
+        pendingGap = word.trailingGap();
+      } else if (!clauses.isEmpty()) {
+        pendingGap += word.trailingGap();
+      }
+    }
+    return clauses.isEmpty() ? Optional.empty() : Optional.of(near(clauses, slop));
   }
 
-  private Optional<SpanQuery> word(String word) {
-    return isWildcard(word) ? Optional.of(wildcard(word)) : analyzed(word);
+  private Word word(String word) {
+    return isWildcard(word) ? new Word(Optional.of(wildcard(word)), 0, 0) : analyzed(word);
   }
 
   private static boolean isWildcard(String word) {
@@ -78,49 +86,43 @@ final class SpanPhraseBuilder {
         new WildcardQuery(new Term(field, wildcardNormalizer.apply(word))));
   }
 
-  private Optional<SpanQuery> analyzed(String word) {
-    List<Position> positions = positions(tokens(word));
-    if (positions.isEmpty()) {
-      return Optional.empty();
-    }
-    if (positions.size() == 1) {
-      return Optional.of(positions.getFirst().query());
-    }
-    SpanNearQuery.Builder near = new SpanNearQuery.Builder(field, true).setSlop(0);
-    positions.forEach(
-        position -> {
-          if (position.gap() > 0) {
-            near.addGap(position.gap());
-          }
-          near.addClause(position.query());
-        });
-    return Optional.of(near.build());
-  }
-
-  private SpanQuery ordered(List<SpanQuery> clauses, int clauseSlop) {
-    if (clauses.size() == 1) {
-      return clauses.getFirst();
-    }
-    SpanNearQuery.Builder near = new SpanNearQuery.Builder(field, true).setSlop(clauseSlop);
-    clauses.forEach(near::addClause);
-    return near.build();
-  }
-
-  private List<Position> positions(List<Token> tokens) {
-    List<Position> positions = new ArrayList<>();
-    for (Token token : tokens) {
+  private Word analyzed(String word) {
+    Analysis analysis = analyze(word);
+    List<Gapped> positions = new ArrayList<>();
+    for (Token token : analysis.tokens()) {
       SpanTermQuery term = new SpanTermQuery(new Term(field, token.term()));
       if (positions.isEmpty() || token.positionIncrement() > 0) {
         int gap = positions.isEmpty() ? 0 : token.positionIncrement() - 1;
-        positions.add(new Position(gap, new ArrayList<>(List.of(term))));
+        positions.add(new Gapped(gap, term));
       } else {
-        positions.getLast().alternatives().add(term);
+        positions.set(positions.size() - 1, positions.getLast().or(term));
       }
     }
-    return positions;
+    int leadingGap =
+        analysis.tokens().isEmpty()
+            ? 0
+            : Math.max(0, analysis.tokens().getFirst().positionIncrement() - 1);
+    return positions.isEmpty()
+        ? new Word(Optional.empty(), 0, analysis.endIncrement())
+        : new Word(Optional.of(near(positions, 0)), leadingGap, analysis.endIncrement());
   }
 
-  private List<Token> tokens(String word) {
+  private SpanQuery near(List<Gapped> clauses, int clauseSlop) {
+    if (clauses.size() == 1) {
+      return clauses.getFirst().span();
+    }
+    SpanNearQuery.Builder near = new SpanNearQuery.Builder(field, true).setSlop(clauseSlop);
+    clauses.forEach(
+        clause -> {
+          if (clause.gap() > 0) {
+            near.addGap(clause.gap());
+          }
+          near.addClause(clause.span());
+        });
+    return near.build();
+  }
+
+  private Analysis analyze(String word) {
     List<Token> tokens = new ArrayList<>();
     try (TokenStream stream = analyzer.tokenStream(field, word)) {
       CharTermAttribute term = stream.addAttribute(CharTermAttribute.class);
@@ -130,19 +132,27 @@ final class SpanPhraseBuilder {
         tokens.add(new Token(term.toString(), increment.getPositionIncrement()));
       }
       stream.end();
+      return new Analysis(tokens, increment.getPositionIncrement());
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
-    return tokens;
+  }
+
+  /** A word's span, with the positions removed by analysis before and after it. */
+  private record Word(Optional<SpanQuery> span, int leadingGap, int trailingGap) {}
+
+  private record Analysis(List<Token> tokens, int endIncrement) {}
+
+  private record Gapped(int gap, SpanQuery span) {
+    Gapped or(SpanQuery alternative) {
+      SpanQuery[] alternatives =
+          span instanceof SpanOrQuery any
+              ? Stream.concat(Arrays.stream(any.getClauses()), Stream.of(alternative))
+                  .toArray(SpanQuery[]::new)
+              : new SpanQuery[] {span, alternative};
+      return new Gapped(gap, new SpanOrQuery(alternatives));
+    }
   }
 
   private record Token(String term, int positionIncrement) {}
-
-  private record Position(int gap, List<SpanQuery> alternatives) {
-    SpanQuery query() {
-      return alternatives.size() == 1
-          ? alternatives.getFirst()
-          : new SpanOrQuery(alternatives.toArray(SpanQuery[]::new));
-    }
-  }
 }

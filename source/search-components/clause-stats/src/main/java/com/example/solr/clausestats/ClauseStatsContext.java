@@ -2,29 +2,35 @@ package com.example.solr.clausestats;
 
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.stream.Stream;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.request.SolrRequestInfo;
 
-/** The per-request accumulator root, stored in the request context. */
+/**
+ * The per-request accumulator root, stored in the request context. Each clause is instrumented by
+ * the first scoring execution of the request only; later executions (second passes, grouping,
+ * expand, explain) see the plain inner weight.
+ */
 final class ClauseStatsContext {
 
   private static final String KEY = ClauseStatsContext.class.getName();
 
   private final ClauseStatsParams params;
-  private final boolean scoresObservable;
-  private final Map<String, Queue<ClauseAccumulator>> clauses = new ConcurrentHashMap<>();
+  private final Optional<String> unsupportedReason;
+  private final Map<TapQuery, ClauseAccumulator> instrumented = new ConcurrentHashMap<>();
+  private final Set<TapQuery> unscored = ConcurrentHashMap.newKeySet();
   private final Set<String> warnings = ConcurrentHashMap.newKeySet();
 
-  ClauseStatsContext(ClauseStatsParams params, boolean scoresObservable) {
+  ClauseStatsContext(ClauseStatsParams params, Optional<String> unsupportedReason) {
     this.params = params;
-    this.scoresObservable = scoresObservable;
+    this.unsupportedReason = unsupportedReason;
+    unsupportedReason.map(Warnings::unsupportedRequest).ifPresent(warnings::add);
   }
 
   static Optional<ClauseStatsContext> current() {
@@ -45,18 +51,17 @@ final class ClauseStatsContext {
     return params;
   }
 
-  boolean selects(String tag) {
-    return params.tags().selects(tag);
+  boolean observes(TapQuery clause) {
+    return unsupportedReason.isEmpty() && params.tags().selects(clause.tag());
   }
 
-  boolean scoresObservable() {
-    return scoresObservable;
+  Optional<ClauseAccumulator> instrument(TapQuery clause, CollectMode collect) {
+    ClauseAccumulator fresh = new ClauseAccumulator(collect);
+    return instrumented.putIfAbsent(clause, fresh) == null ? Optional.of(fresh) : Optional.empty();
   }
 
-  ClauseAccumulator register(String tag, CollectMode collect) {
-    ClauseAccumulator clause = new ClauseAccumulator(collect);
-    clauses.computeIfAbsent(tag, unused -> new ConcurrentLinkedQueue<>()).add(clause);
-    return clause;
+  void unscored(TapQuery clause) {
+    unscored.add(clause);
   }
 
   void warn(String code) {
@@ -65,14 +70,15 @@ final class ClauseStatsContext {
 
   ShardStats snapshot(long matchedDocs) {
     NavigableMap<String, TagTotals> tags = new TreeMap<>();
-    clauses.forEach((tag, accumulators) -> tags.put(tag, totals(accumulators)));
-    return new ShardStats(matchedDocs, params.exact(), tags, new TreeSet<>(warnings));
-  }
-
-  private static TagTotals totals(Queue<ClauseAccumulator> accumulators) {
-    return accumulators.stream()
-        .map(ClauseAccumulator::totals)
-        .reduce(TagTotals::plus)
-        .orElseThrow();
+    instrumented.forEach(
+        (clause, accumulator) -> tags.merge(clause.tag(), accumulator.totals(), TagTotals::plus));
+    NavigableSet<String> codes =
+        Stream.concat(
+                warnings.stream(),
+                unscored.stream()
+                    .filter(clause -> !instrumented.containsKey(clause))
+                    .map(clause -> Warnings.nonScoringContext(clause.tag())))
+            .collect(TreeSet::new, Set::add, Set::addAll);
+    return new ShardStats(matchedDocs, params.exact(), tags, codes);
   }
 }

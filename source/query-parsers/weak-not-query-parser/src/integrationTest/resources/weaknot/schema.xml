@@ -17,9 +17,18 @@
     </analyzer>
   </fieldType>
 
+  <fieldType name="text_stop" class="solr.TextField" positionIncrementGap="100">
+    <analyzer>
+      <tokenizer class="solr.StandardTokenizerFactory"/>
+      <filter class="solr.LowerCaseFilterFactory"/>
+      <filter class="solr.StopFilterFactory"/>
+    </analyzer>
+  </fieldType>
+
   <field name="_version_" type="long" indexed="true" stored="true"/>
   <field name="id" type="string" indexed="true" stored="true" required="true"/>
   <field name="group" type="string" indexed="true" stored="true"/>
   <field name="content" type="text_standard" indexed="true" stored="true"/>
+  <field name="content_stop" type="text_stop" indexed="true" stored="true"/>
   <field name="content_ws" type="text_whitespace" indexed="true" stored="true"/>
 </schema>

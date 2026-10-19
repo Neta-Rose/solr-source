@@ -2,7 +2,6 @@ package com.example.solr.clausestats;
 
 import static com.example.solr.testing.Params.params;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.within;
 
 import com.example.solr.testing.EmbeddedSolrExtension;
 import java.util.LinkedHashMap;
@@ -150,7 +149,7 @@ class FacetOracleIT {
         tapped(disjunction(terms("beta"), "rows", "10", "sort", "num asc", "fl", fl));
 
     assertThat(stats.tags()).isEmpty();
-    assertThat(stats.warnings()).containsExactly("tag_in_non_scoring_context:beta");
+    assertThat(stats.warnings()).containsExactly("unsupported_request:sort");
   }
 
   @Test
@@ -203,16 +202,5 @@ class FacetOracleIT {
 
     assertThat(stats.docCount("shared"))
         .isEqualTo(facetCount(base, "content:alpha") + facetCount(base, "content:beta"));
-  }
-
-  @Test
-  void samplingEstimatesCountsAndSharesOfTheWholeResultSet() {
-    ClauseStatsResponse stats =
-        tapped(disjunction(terms("alpha", "always"), "rows", "10", "clauseStats.sample", "0.1"));
-
-    assertThat(stats.total("sampled")).isEqualTo(true);
-    assertThat(stats.docCount("alpha")).isCloseTo(1_000L, within(100L));
-    assertThat(stats.number("alpha", "docShare")).isCloseTo(0.5, within(0.05));
-    assertThat(stats.number("always", "docShare")).isCloseTo(1.0, within(0.1));
   }
 }

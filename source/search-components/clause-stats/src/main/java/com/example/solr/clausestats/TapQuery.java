@@ -40,15 +40,15 @@ public final class TapQuery extends Query {
       throws IOException {
     Weight inner = in.createWeight(searcher, mode, boost);
     return ClauseStatsContext.current()
-        .filter(context -> context.selects(tag))
-        .map(context -> tap(context, inner, mode))
+        .filter(context -> context.observes(this))
+        .flatMap(context -> tap(context, inner, mode))
         .orElse(inner);
   }
 
-  private Weight tap(ClauseStatsContext context, Weight inner, ScoreMode mode) {
-    if (!mode.needsScores() || !context.scoresObservable()) {
-      context.warn(Warnings.nonScoringContext(tag));
-      return inner;
+  private Optional<Weight> tap(ClauseStatsContext context, Weight inner, ScoreMode mode) {
+    if (!mode.needsScores()) {
+      context.unscored(this);
+      return Optional.empty();
     }
     ClauseStatsParams params = context.params();
     if (params.exact() && !mode.isExhaustive()) {
@@ -57,7 +57,9 @@ public final class TapQuery extends Query {
           "clauseStats.exact=true but the query runs with pruning score mode " + mode);
     }
     CollectMode effective = params.collectFor(collect);
-    return new TapWeight(this, inner, context.register(tag, effective), effective, params);
+    return context
+        .instrument(this, effective)
+        .map(accumulator -> new TapWeight(this, inner, accumulator, effective, params));
   }
 
   @Override

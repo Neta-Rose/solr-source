@@ -48,13 +48,3 @@ testing {
 tasks.named("check") {
     dependsOn(testing.suites.named("integrationTest"))
 }
-
-val collectPluginJars by tasks.registering(Copy::class) {
-    from(tasks.named("jar"))
-    from(configurations.named("runtimeClasspath"))
-    into(rootProject.layout.buildDirectory.dir("jars"))
-}
-
-tasks.named("assemble") {
-    dependsOn(collectPluginJars)
-}

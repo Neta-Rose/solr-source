@@ -53,22 +53,14 @@ class ObservationalIT {
         .toList();
   }
 
-  @ParameterizedTest(name = "exact={0} collect={1} sample={2}")
-  @CsvSource({
-    "true, score, 1",
-    "false, score, 1",
-    "true, count, 1",
-    "false, count, 1",
-    "true, score, 0.1"
-  })
-  void resultsAndScoresAreIdenticalWithInstrumentation(
-      String exact, String collect, String sample) {
+  @ParameterizedTest(name = "exact={0} collect={1}")
+  @CsvSource({"true, score", "false, score", "true, count", "false, count"})
+  void resultsAndScoresAreIdenticalWithInstrumentation(String exact, String collect) {
     ModifiableSolrParams instrumented =
         new ModifiableSolrParams(BOOSTED_DISJUNCTION)
             .set(ClauseStatsParams.ENABLE, true)
             .set(ClauseStatsParams.EXACT, exact)
-            .set(ClauseStatsParams.COLLECT, collect)
-            .set(ClauseStatsParams.SAMPLE, sample);
+            .set(ClauseStatsParams.COLLECT, collect);
 
     assertThat(ranking(instrumented)).hasSize(25).isEqualTo(ranking(BOOSTED_DISJUNCTION));
   }
@@ -96,7 +88,8 @@ class ObservationalIT {
     SOLR.inRequest(
         params(),
         request -> {
-          new ClauseStatsContext(ClauseStatsParams.parse(params()), true).installOn(request);
+          new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty())
+              .installOn(request);
           TapQuery query = tap("t");
 
           assertThatThrownBy(
@@ -115,7 +108,8 @@ class ObservationalIT {
         params(),
         request -> {
           new ClauseStatsContext(
-                  ClauseStatsParams.parse(params(ClauseStatsParams.EXACT, "false")), true)
+                  ClauseStatsParams.parse(params(ClauseStatsParams.EXACT, "false")),
+                  Optional.empty())
               .installOn(request);
 
           assertThat(tap("t").createWeight(request.getSearcher(), ScoreMode.TOP_SCORES, 1f))
@@ -130,7 +124,8 @@ class ObservationalIT {
         params(),
         request -> {
           new ClauseStatsContext(
-                  ClauseStatsParams.parse(params(ClauseStatsParams.TAGS, "content.*")), true)
+                  ClauseStatsParams.parse(params(ClauseStatsParams.TAGS, "content.*")),
+                  Optional.empty())
               .installOn(request);
           IndexSearcher searcher = request.getSearcher();
           FixedWeightQuery inner =
@@ -152,7 +147,7 @@ class ObservationalIT {
         params(),
         request -> {
           ClauseStatsContext context =
-              new ClauseStatsContext(ClauseStatsParams.parse(params()), true);
+              new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty());
           context.installOn(request);
           IndexSearcher searcher = request.getSearcher();
 

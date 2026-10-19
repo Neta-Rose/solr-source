@@ -8,8 +8,8 @@ import org.apache.solr.handler.component.SearchComponent;
 import org.apache.solr.handler.component.ShardRequest;
 import org.apache.solr.handler.component.ShardResponse;
 import org.apache.solr.request.SolrQueryRequest;
+import org.apache.solr.response.SolrQueryResponse;
 import org.apache.solr.search.SolrIndexSearcher;
-import org.apache.solr.search.SortSpec;
 import org.apache.solr.search.stats.LocalStatsCache;
 import org.apache.solr.search.stats.StatsCache;
 
@@ -27,10 +27,9 @@ public final class ClauseStatsComponent extends SearchComponent {
       return;
     }
     ClauseStatsParams params = ClauseStatsParams.parse(rb.req.getParams());
-    // A pure field sort scores the returned page in a second pass, which would count it twice.
-    boolean scoresObservable = !isPureFieldSort(rb.getSortSpec());
-    new ClauseStatsContext(params, scoresObservable).installOn(rb.req);
-    if (scoresObservable) {
+    Optional<String> unsupported = RequestSupport.unsupportedReason(rb);
+    new ClauseStatsContext(params, unsupported).installOn(rb.req);
+    if (unsupported.isEmpty()) {
       rb.setFieldFlags(rb.getFieldFlags() | SolrIndexSearcher.GET_SCORES);
     }
     if (params.exact()) {
@@ -43,6 +42,9 @@ public final class ClauseStatsComponent extends SearchComponent {
     ClauseStatsContext.of(rb.req)
         .ifPresent(
             context -> {
+              if (SolrQueryResponse.isPartialResults(rb.rsp.getResponseHeader())) {
+                context.warn(Warnings.PARTIAL_RESULTS);
+              }
               ShardStats stats = context.snapshot(matchedDocs(rb));
               rb.rsp.add(
                   SECTION,
@@ -100,10 +102,6 @@ public final class ClauseStatsComponent extends SearchComponent {
                 unused ->
                     new ClauseStatsMerger(
                         ClauseStatsParams.parse(rb.req.getParams()), hasGlobalStats(rb.req)));
-  }
-
-  private static boolean isPureFieldSort(SortSpec spec) {
-    return spec != null && spec.getSort() != null && !spec.includesScore();
   }
 
   private static long matchedDocs(ResponseBuilder rb) {

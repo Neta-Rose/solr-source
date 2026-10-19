@@ -2,32 +2,44 @@ package com.example.solr.clausestats;
 
 import java.io.IOException;
 import java.util.Collection;
+import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.FilterScorer;
 import org.apache.lucene.search.Scorer;
+import org.apache.lucene.util.Bits;
 
 /**
- * Delegates the {@link Scorer} members that {@link FilterScorer} leaves at wrong-but-plausible
- * defaults, and suppresses pruning hints when counts must be exact. {@code nextDocsAndScores} is
- * intentionally inherited: the default calls {@link #score()} virtually, keeping the tap live.
+ * Records every document the inner scorer scores, whether one at a time through {@link #score()} or
+ * in batches through {@link #nextDocsAndScores}, and delegates the {@link Scorer} members that
+ * {@link FilterScorer} leaves at wrong-but-plausible defaults. Pruning hints are suppressed when
+ * counts must be exact.
  */
 abstract sealed class TapScorer extends FilterScorer permits ScoringTapScorer, CountingTapScorer {
 
   final LeafAccumulator accumulator;
-  final int docBase;
-  final int sampleThreshold;
   private final boolean exact;
 
-  TapScorer(
-      Scorer in, LeafAccumulator accumulator, int docBase, int sampleThreshold, boolean exact) {
+  TapScorer(Scorer in, LeafAccumulator accumulator, boolean exact) {
     super(in);
     this.accumulator = accumulator;
-    this.docBase = docBase;
-    this.sampleThreshold = sampleThreshold;
     this.exact = exact;
   }
 
-  final boolean sampled(int doc) {
-    return sampleThreshold == Sampling.SCALE || Sampling.selects(docBase + doc, sampleThreshold);
+  abstract void record(int doc, float score);
+
+  @Override
+  public final float score() throws IOException {
+    float score = in.score();
+    record(in.docID(), score);
+    return score;
+  }
+
+  @Override
+  public final void nextDocsAndScores(int upTo, Bits liveDocs, DocAndFloatFeatureBuffer buffer)
+      throws IOException {
+    in.nextDocsAndScores(upTo, liveDocs, buffer);
+    for (int i = 0; i < buffer.size; i++) {
+      record(buffer.docs[i], buffer.features[i]);
+    }
   }
 
   @Override

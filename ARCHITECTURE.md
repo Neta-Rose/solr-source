@@ -8,8 +8,11 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 - **`build-logic`** is an included build with two convention plugins. `java-conventions`: Java 21
   toolchain, `-Xlint:all -Werror`, Error Prone, Spotless with google-java-format.
   `solr-plugin`: `solr-core` as `compileOnly`, a `test` and an `integrationTest` JVM test suite
-  (JUnit 5, AssertJ, jqwik, `test-support`), and `assemble` copying the jar plus its runtime
-  classpath flat into `build/jars/`, which the image copies to `/opt/solr/lib`.
+  (JUnit 5, AssertJ, jqwik, `test-support`). The root project resolves every plugin's runtime
+  variant into `build/jars/` with a `Sync`, so the folder the image copies to `/opt/solr/lib`
+  holds exactly the current jars; a stale version would load every plugin twice.
+- **Releases** are tag-driven (`vX.Y.Z`); jars are reproducible (no timestamps, fixed order) and
+  carry `Implementation-Title`/`Implementation-Version`.
 - **No runtime dependencies on Solr or Lucene.** The server provides them; shipping a second copy
   in `/opt/solr/lib` means two versions on one classpath.
 - **Versions** are only in `gradle/libs.versions.toml`. google-java-format stays on 1.35.x:
@@ -28,26 +31,35 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 - **Properties over examples where a law exists.** Shard merging is associative and commutative,
   with an identity; the wire codec round-trips; the tokenizer never exceeds its limit,
   reconstructs its input, reports exact offsets and matches `WhitespaceTokenizer` within the
-  limit; sampling is pure and monotone.
+  limit; the stream contract holds under Lucene's `ValidatingTokenFilter`, including behind an
+  offset-shifting char filter.
 - **Oracles over expectations where Solr can answer.** `FacetOracleIT` checks every tagged count
   against a `json.facet` query facet. `DistributedIT` runs the same corpus on one core and on two
   shards and requires the same report. `ObservationalIT` requires byte-identical rankings and
   scores with instrumentation on.
+- **Random differential testing.** `RandomQueryIT` generates 200 seeded nested boolean queries
+  (should/must/filter/must_not, nesting, boosts, ranges, phrases) under random scoring options and
+  checks every clause against a search for "result set ∩ clause ∩ every enclosing bool".
+  `RequestFeaturesIT` runs a matrix of request features and requires each to be exact or
+  declined.
 - **Bytecode where behaviour cannot tell.** `ScorerHotPathTest` reads the compiled hot methods
   with ASM and fails on any monitor, `java.util.concurrent` call, allocation or `invokedynamic`.
 - Fixtures start once per owning class: JUnit fires class callbacks for `@Nested` classes too,
   and they must share the running instance.
-- Every clause-stats bug fixed here has a test that fails on the old code, and the
-  `scorerSupplier`, `count` and `isCacheable` traps below were checked the same way, by
+- Every bug fixed here has a test that fails on the old code, and the `scorerSupplier`,
+  `count`, `isCacheable` and batch-scoring traps below were checked the same way, by
   reintroducing them and watching a test fail.
+- **Performance is measured, not asserted.** `ClauseStatsBenchmark` (JMH, 200k documents,
+  10-clause disjunction, exhaustive scoring) on the development container: untapped 7.9 ms,
+  stats off 7.5 ms, `count` 7.6 ms, `score` 8.3 ms, all within run-to-run noise of each other.
 
 ## clause-stats
 
 ### Flow
 
 ```
-prepare()            parse params; install ClauseStatsContext on the request;
-                     force GET_SCORES and exhaustive collection (needDocSet) unless a pure field sort
+prepare()            parse params; RequestSupport decides whether the first scoring pass is complete;
+                     install ClauseStatsContext; force GET_SCORES and exhaustive collection
 TapQuery.createWeight -> TapWeight -> TapScorerSupplier -> ScoringTapScorer / CountingTapScorer
                      each clause gets its own ClauseAccumulator; one LeafAccumulator per segment
 process()            snapshot -> ShardStats (raw sums)
@@ -64,35 +76,48 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
   no request asked for stats or the tag is not selected. Tests assert identity, not equality.
 - **Immutable queries.** `Query` objects are cached and shared across requests, so `TapQuery` holds
   no state; accumulators are found through `SolrRequestInfo` at `createWeight` time.
-- **Lock-free hot path.** `score()` does a compare, a sampling check and a few adds on plain
-  fields of a `LeafAccumulator`, owned by one scoring thread. Accumulators are only read after
-  scoring finishes.
+- **Lock-free hot path.** Each scored document costs a compare and a few adds on plain fields
+  of a `LeafAccumulator`, owned by one scoring thread. Accumulators are only read after scoring
+  finishes.
+- **Batch scoring stays batched.** Lucene 10 scores disjunctions through
+  `Scorer.nextDocsAndScores`. `TapScorer` delegates the batch to the inner scorer and records the
+  buffer afterwards; inheriting the default would fall back to a virtual `score()` per document,
+  which measured 1.8x slower.
 - **Counting happens at `score()`, never at `iterator()`.** That counts documents in the result
   set that the clause contributed to. Counting at the iterator would include documents a
   conjunction rejected, and would depend on the parent's skipping strategy.
 - **One accumulator per clause.** `lastDoc` dedupes repeated `score()` calls for one document by
   one scorer. Shared across clauses with the same tag, it silently merged or dropped documents
   depending on whether Lucene ran doc-at-a-time or the windowed `BooleanScorer`. A tag's totals
-  are now the sum over its clauses, independent of execution strategy.
+  are the sum over its clauses, independent of execution strategy.
+- **First scoring pass only.** A clause (by `TapQuery` equality) is instrumented by the first
+  scoring weight created for it in the request. Grouping's second pass, the score-filling pass of
+  a sorted page, `expand`, explain and highlighting all create later weights and get the plain
+  inner weight, so nothing is counted twice. Non-scoring weights are recorded, and a
+  `tag_in_non_scoring_context` warning is emitted only for clauses never scored at all.
+- **Exact or declined.** The first pass scores every match only when the primary sort is
+  relevance and no post filter reshapes the result set. `RequestSupport` checks both; otherwise
+  the request reports no tags and one `unsupported_request:<reason>`. A field-first sort lets
+  Lucene skip scoring documents that cannot compete on the field, so counts would be partial.
 - **Raw sums on the wire, derivation once.** Shards send `docCount`, `scoreSum`, `scoreSumSq`,
-  `scoreMax`, `matchedDocs`, `exact`. Shares, means, stddev, extrapolation and rollup are computed
+  `scoreMax`, `matchedDocs`, `exact`. Shares, means, stddev and rollup are computed
   only in `ClauseStatsReport`, for single-node and distributed requests alike: percentages do not
   compose across shards. The discriminator is `isShard`, not `rb.isDistributed()`; the latter is
   true on the coordinator and false on shards.
-- **Sampling** is a pure function of the global doc id (golden-ratio premix + MurmurHash3
-  `fmix32`, bucketed out of 10,000). Every clause samples the same documents, so relative shares
-  stay comparable. The truncated mix is measurably biased below 5% (3.6% error at 1%). Sums and
-  `docCount` are scaled by the quantized `10000 / threshold`; `docShare` uses the extrapolated
-  count over the true `matchedDocs`; `scoreMax` and `matchedDocs` are never scaled; mean, stddev
-  and `scoreShare` are ratios of sampled values and need no scaling.
+- **No sampling.** An earlier `clauseStats.sample` option skipped bookkeeping for a fraction of
+  documents. The inner clause is scored either way, so it could not save time: it measured 60%
+  slower than exact counting, and approximate. It was removed; Solr ignores the parameter.
 
 ### Hazards and how each is handled
 
 | Hazard | Handling |
 |---|---|
 | Block-max WAND skips scoring non-competitive documents | `exact=true`: `prepare` forces exhaustive collection; `createWeight` throws 500 if a pruning `ScoreMode` still arrives; `setMinCompetitiveScore`/`setTopLevelScoringClause` are swallowed. `exact=false`: hints pass through, `counts_are_lower_bounds`. |
-| Pure field sort: Solr collects without scores, then scores the returned page in a second pass | The context is created with scoring unobservable; every tap declines and warns, rather than counting the page twice or reporting only the page. |
-| `fq` / `filter()` clauses are never scored | Untapped, `tag_in_non_scoring_context:<tag>`. |
+| Later passes in one request (grouping, page score filling, `expand`, explain) | Only the first scoring pass is instrumented. |
+| Field-first sort, post filters | `unsupported_request:<reason>`, no tags. |
+| `fq`, `filter`, `must_not` clauses are never scored | Untapped, `tag_in_non_scoring_context:<tag>`. |
+| `timeAllowed` or another limit cut the search short | `partial_results`. |
+| A shard sends a malformed payload | Unknown collect modes decode as count-only; non-statistics payloads are ignored. |
 | `queryResultCache` hit: the query never runs | Empty `tags` plus `no_clauses_instrumented_possible_cache_hit`, never fabricated zeros. |
 | Per-shard IDF makes scores incomparable | Score fields dropped and warned unless the coordinator's `statsCache` is non-local. Read from `PluginInfo`, since Solr exposes no configured instance. |
 | Duplicate shard response | 500; a doubled count is never merged. |
@@ -110,7 +135,9 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
   would return a bulk scorer over the untapped inner scorer.
 - `FilterScorer` does not delegate `getMaxScore`, `advanceShallow` (default `MAX_VALUE`),
   `smoothingScore` (default `0`) or `getChildren` (default empty). `TapScorer` delegates all four.
-- `Scorer.nextDocsAndScores` must stay inherited: the default calls `this.score()` virtually.
+- `Scorer.nextDocsAndScores` (new in Lucene 10) must be implemented, by delegating and then
+  recording the buffer. Delegating alone would bypass the tap; inheriting the default keeps the
+  tap but loses batch scoring.
 - `TapQuery.rewrite` compares with `==` on purpose; identity is Lucene's "stable" signal.
 - `ResponseBuilder.stage` is private in Solr 10 (`getStage()`); `rb.getNumberDocumentsFound()`
   reads only the merged distributed list, so `matchedDocs` comes from `rb.getResults()`.
@@ -120,8 +147,8 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
 - No sole-match statistic ("documents matched only by this clause"). The bulk `BooleanScorer`
   visits clauses window by window, so a streaming counter cannot know a document's other clauses.
   It would need per-segment bitsets.
-- Anything that executes the query a second time within one request (a custom component that
-  re-runs `q`) adds to the same request's accumulators.
+- Requests sorted by a field first, or using post filters such as `{!collapse}`, are declined
+  rather than counted.
 
 ## weak-not-query-parser
 
@@ -134,6 +161,12 @@ A translator to stock span queries; no custom `Query`, `Weight` or `Scorer`.
 - Lucene 10's `QueryBuilder` has no span helper, so `SpanPhraseBuilder` walks the analyzer:
   tokens at one position become a `SpanOrQuery`, gaps become `SpanNearQuery` gap clauses, words
   are chained in order with the requested slop.
+- Each word is analyzed alone, so the positions a word consumed without producing a token
+  (stopwords) are read from `TokenStream.end()`, which carries the increment of filtered tokens,
+  and become gaps. A word that the tokenizer drops entirely, like `-`, consumes no position.
+- The parser rewrites its query against the request's searcher. That expands wildcards once and
+  runs Lucene's clause-count check while a `SyntaxError` (400) can still be returned; otherwise
+  an over-broad pattern failed later as an internal error.
 - Wildcard words are recognized before analysis, because a tokenizer would split or drop `?`.
   They are normalized like Solr's own wildcard terms (`TextField.analyzeMultiTerm`, otherwise
   `Analyzer.normalize`).
@@ -157,3 +190,5 @@ A translator to stock span queries; no custom `Query`, `Weight` or `Scorer`.
   and a coordinator node (`coordinator`). Solr 10 node roles take `overseer:disallowed`, not
   `off`, which aborts startup.
 - `configs/conf1` sets `ExactStatsCache`, which `clause-stats` needs for cross-shard scores.
+- The compose stack is for development: ZooKeeper runs with open ACLs and Solr without TLS or
+  authentication.

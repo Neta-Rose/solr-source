@@ -1,11 +1,13 @@
 package com.example.solr.weaknot;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.queries.spans.SpanNotQuery;
 import org.apache.lucene.queries.spans.SpanOrQuery;
 import org.apache.lucene.queries.spans.SpanQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.solr.common.params.SolrParams;
@@ -30,12 +32,22 @@ final class WeakNotQParser extends QParser {
     SpanPhraseBuilder phrases =
         SpanPhraseBuilder.forField(weakNot.field(), fieldType, weakNot.slop());
     try {
-      return phrases
-          .build(weakNot.include())
-          .map(include -> excluding(include, exclusions(phrases, weakNot), weakNot))
-          .orElseGet(() -> new MatchNoDocsQuery("weakNot: query text analyzed to no terms"));
+      Query query =
+          phrases
+              .build(weakNot.include())
+              .map(include -> excluding(include, exclusions(phrases, weakNot), weakNot))
+              .orElseGet(() -> new MatchNoDocsQuery("weakNot: query text analyzed to no terms"));
+      return req.getSearcher().rewrite(query);
     } catch (UncheckedIOException e) {
       throw new SyntaxError("weakNot: failed to analyze query text", e);
+    } catch (IndexSearcher.TooManyClauses e) {
+      throw new SyntaxError(
+          "weakNot: wildcards expand to more than "
+              + IndexSearcher.getMaxClauseCount()
+              + " terms; use a more specific pattern",
+          e);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 
