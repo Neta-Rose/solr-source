@@ -34,8 +34,7 @@ final class TapWeight extends FilterWeight {
     ScorerSupplier inner = in.scorerSupplier(context);
     return inner == null
         ? null
-        : new TapScorerSupplier(
-            inner, accumulator.forLeaf(context.ord), collect, context.docBase, params);
+        : new TapScorerSupplier(inner, accumulator.forLeaf(context.ord), collect, params);
   }
 
   @Override

@@ -2,9 +2,11 @@ package com.example.solr.weaknot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
 import java.util.List;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.en.EnglishAnalyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
@@ -16,6 +18,7 @@ import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SpanPhraseBuilderTest {
@@ -25,6 +28,11 @@ class SpanPhraseBuilderTest {
   private static SpanPhraseBuilder standard(int slop) {
     Analyzer analyzer = new StandardAnalyzer();
     return new SpanPhraseBuilder(FIELD, analyzer, word -> analyzer.normalize(FIELD, word), slop);
+  }
+
+  private static SpanPhraseBuilder withStopwords() {
+    Analyzer analyzer = new StandardAnalyzer(EnglishAnalyzer.ENGLISH_STOP_WORDS_SET);
+    return new SpanPhraseBuilder(FIELD, analyzer, word -> analyzer.normalize(FIELD, word), 0);
   }
 
   private static SpanPhraseBuilder canned(Token... tokens) {
@@ -144,9 +152,26 @@ class SpanPhraseBuilderTest {
     }
 
     @Override
-    public void reset() throws java.io.IOException {
+    public void reset() throws IOException {
       super.reset();
       next = 0;
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "man of steel, 'spanNear([content:man, SpanGap(:1), content:steel], 0, true)'",
+    "man of the steel, 'spanNear([content:man, SpanGap(:2), content:steel], 0, true)'",
+    "the iron, content:iron",
+    "iron the, content:iron",
+    "iron - man, 'spanNear([content:iron, content:man], 0, true)'"
+  })
+  void removedWordsLeaveGapsButPunctuationDoesNot(String text, String expected) {
+    assertThat(withStopwords().build(text)).get().hasToString(expected);
+  }
+
+  @Test
+  void textOfOnlyStopwordsBuildsNothing() {
+    assertThat(withStopwords().build("of the")).isEmpty();
   }
 }

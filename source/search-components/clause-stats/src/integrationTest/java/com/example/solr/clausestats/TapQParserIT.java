@@ -200,23 +200,6 @@ class TapQParserIT {
               "q1",
               "content:alpha"));
     }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"0", "-0.5", "1.5"})
-    void rejectsSampleRatesOutsideTheUnitInterval(String rate) {
-      assertBadRequest(
-          params(
-              "q",
-              "{!bool should=$c}",
-              "c",
-              "{!tap tag=t v=$q1}",
-              "q1",
-              "content:alpha",
-              ClauseStatsParams.ENABLE,
-              "true",
-              ClauseStatsParams.SAMPLE,
-              rate));
-    }
   }
 
   @Nested
@@ -315,7 +298,6 @@ class TapQParserIT {
     assertThat(stats.total("matchedDocs")).isEqualTo(30L);
     assertThat(stats.total("shards")).isEqualTo(1);
     assertThat(stats.total("exact")).isEqualTo(true);
-    assertThat(stats.total("sampled")).isEqualTo(false);
     assertThat(stats.docCount("content.terms")).isEqualTo(30);
     assertThat(stats.docCount("recency")).isEqualTo(11);
     assertThat(stats.rollup("content").get("docCountSum")).isEqualTo(45L);

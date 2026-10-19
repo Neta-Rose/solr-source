@@ -31,6 +31,21 @@ tasks.withType<JavaCompile>().configureEach {
     }
 }
 
+tasks.withType<AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
+tasks.withType<Jar>().configureEach {
+    manifest {
+        attributes(
+            "Implementation-Title" to project.name,
+            "Implementation-Version" to project.version,
+            "Build-Jdk-Spec" to version("java"),
+        )
+    }
+}
+
 spotless {
     java {
         googleJavaFormat(version("googleJavaFormat"))

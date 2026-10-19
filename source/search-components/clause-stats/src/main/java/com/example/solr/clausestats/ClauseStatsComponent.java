@@ -1,6 +1,10 @@
 package com.example.solr.clausestats;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import org.apache.lucene.search.Query;
 import org.apache.solr.common.params.ShardParams;
 import org.apache.solr.core.PluginInfo;
 import org.apache.solr.handler.component.ResponseBuilder;
@@ -8,8 +12,7 @@ import org.apache.solr.handler.component.SearchComponent;
 import org.apache.solr.handler.component.ShardRequest;
 import org.apache.solr.handler.component.ShardResponse;
 import org.apache.solr.request.SolrQueryRequest;
-import org.apache.solr.search.SolrIndexSearcher;
-import org.apache.solr.search.SortSpec;
+import org.apache.solr.response.SolrQueryResponse;
 import org.apache.solr.search.stats.LocalStatsCache;
 import org.apache.solr.search.stats.StatsCache;
 
@@ -27,29 +30,39 @@ public final class ClauseStatsComponent extends SearchComponent {
       return;
     }
     ClauseStatsParams params = ClauseStatsParams.parse(rb.req.getParams());
-    // A pure field sort scores the returned page in a second pass, which would count it twice.
-    boolean scoresObservable = !isPureFieldSort(rb.getSortSpec());
-    new ClauseStatsContext(params, scoresObservable).installOn(rb.req);
-    if (scoresObservable) {
-      rb.setFieldFlags(rb.getFieldFlags() | SolrIndexSearcher.GET_SCORES);
-    }
-    if (params.exact()) {
-      rb.setNeedDocSet(true);
+    Optional<String> unsupported = RequestSupport.unsupportedReason(rb);
+    boolean singlePass =
+        unsupported.isEmpty()
+            && params.exact()
+            && RequestSupport.scoresEveryMatch(rb.getSortSpec());
+    new ClauseStatsContext(params, unsupported, singlePass || !params.exact()).installOn(rb.req);
+    if (singlePass) {
+      List<Query> filters = new ArrayList<>(Optional.ofNullable(rb.getFilters()).orElse(List.of()));
+      filters.add(ScoreEveryMatch.INSTANCE);
+      rb.setFilters(filters);
     }
   }
 
   @Override
-  public void process(ResponseBuilder rb) {
-    ClauseStatsContext.of(rb.req)
-        .ifPresent(
-            context -> {
-              ShardStats stats = context.snapshot(matchedDocs(rb));
-              rb.rsp.add(
-                  SECTION,
-                  rb.req.getParams().getBool(ShardParams.IS_SHARD, false)
-                      ? ShardStatsCodec.encode(stats)
-                      : ClauseStatsReport.render(context.params(), stats, 1, true));
-            });
+  public void process(ResponseBuilder rb) throws IOException {
+    Optional<ClauseStatsContext> found = ClauseStatsContext.of(rb.req);
+    if (found.isEmpty()) {
+      return;
+    }
+    ClauseStatsContext context = found.get();
+    if (context.needsStatsPass() && searchedHere(rb)) {
+      context.startInstrumenting();
+      context.matched(StatsPass.run(rb));
+    }
+    if (SolrQueryResponse.isPartialResults(rb.rsp.getResponseHeader())) {
+      context.warn(Warnings.PARTIAL_RESULTS);
+    }
+    ShardStats stats = context.snapshot(context.matched().orElseGet(() -> matchedDocs(rb)));
+    rb.rsp.add(
+        SECTION,
+        rb.req.getParams().getBool(ShardParams.IS_SHARD, false)
+            ? ShardStatsCodec.encode(stats)
+            : ClauseStatsReport.render(context.params(), stats, 1, true));
   }
 
   @Override
@@ -83,6 +96,12 @@ public final class ClauseStatsComponent extends SearchComponent {
     return "Per-clause attribution statistics for {!tap}-tagged query clauses";
   }
 
+  private static boolean searchedHere(ResponseBuilder rb) {
+    int purpose =
+        rb.req.getParams().getInt(ShardParams.SHARDS_PURPOSE, ShardRequest.PURPOSE_GET_TOP_IDS);
+    return rb.getQuery() != null && (purpose & ShardRequest.PURPOSE_GET_TOP_IDS) != 0;
+  }
+
   private static boolean executesQuery(ShardRequest sreq) {
     return (sreq.purpose & ShardRequest.PURPOSE_GET_TOP_IDS) != 0;
   }
@@ -100,10 +119,6 @@ public final class ClauseStatsComponent extends SearchComponent {
                 unused ->
                     new ClauseStatsMerger(
                         ClauseStatsParams.parse(rb.req.getParams()), hasGlobalStats(rb.req)));
-  }
-
-  private static boolean isPureFieldSort(SortSpec spec) {
-    return spec != null && spec.getSort() != null && !spec.includesScore();
   }
 
   private static long matchedDocs(ResponseBuilder rb) {

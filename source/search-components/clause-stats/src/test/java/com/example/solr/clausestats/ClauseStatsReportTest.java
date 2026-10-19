@@ -80,42 +80,6 @@ class ClauseStatsReportTest {
   }
 
   @Nested
-  class Sampling {
-
-    @Test
-    void extrapolatesSumsAndCountsButNotTheMaximum() {
-      NamedList<Object> report =
-          render(
-              shard(1000, score("t", 50, 250.0, 1500.0, 12.5f)), ClauseStatsParams.SAMPLE, "0.1");
-
-      assertThat(get(report, "totals", "sampled")).isEqualTo(true);
-      assertThat(get(report, "tags", "t", "docCount")).isEqualTo(500L);
-      assertThat((double) get(report, "tags", "t", "scoreSum")).isEqualTo(2500.0);
-      assertThat(get(report, "tags", "t", "scoreMax")).isEqualTo(12.5f);
-    }
-
-    @Test
-    void docShareIsTheExtrapolatedCountOverTheTrueResultSize() {
-      NamedList<Object> report =
-          render(shard(1000, count("t", 50)), ClauseStatsParams.SAMPLE, "0.1");
-
-      assertThat((double) get(report, "tags", "t", "docShare")).isEqualTo(0.5);
-    }
-
-    @Test
-    void meanStddevAndScoreSharesAreSamplingInvariant() {
-      ShardStats stats =
-          shard(80, score("a", 8, 40.0, 232.0, 9f), score("b", 8, 120.0, 2000.0, 20f));
-      NamedList<Object> exact = render(stats);
-      NamedList<Object> sampled = render(stats, ClauseStatsParams.SAMPLE, "0.05");
-
-      for (String field : List.of("scoreMean", "scoreStddev", "scoreShare")) {
-        assertThat(get(sampled, "tags", "a", field)).isEqualTo(get(exact, "tags", "a", field));
-      }
-    }
-  }
-
-  @Nested
   class Rollup {
 
     @Test

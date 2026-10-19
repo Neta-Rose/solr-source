@@ -10,8 +10,8 @@ import org.apache.solr.common.util.SimpleOrderedMap;
 
 /**
  * Derives the {@code clauseStats} response section from merged raw sums: shares, means, standard
- * deviations, sample extrapolation, the dotted rollup and warnings. The only place anything is
- * derived, so single-node and distributed responses are produced by the same code.
+ * deviations, the dotted rollup and warnings. The only place anything is derived, so single-node
+ * and distributed responses are produced by the same code.
  */
 final class ClauseStatsReport {
 
@@ -48,12 +48,10 @@ final class ClauseStatsReport {
     NamedList<Object> totals = new SimpleOrderedMap<>();
     totals.add("matchedDocs", stats.matchedDocs());
     if (scoresComparable) {
-      totals.add("scoreSum", extrapolated(totalScore()));
+      totals.add("scoreSum", round(totalScore()));
     }
     totals.add("shards", shards);
     totals.add("exact", stats.exact());
-    totals.add("sampleRate", params.sample());
-    totals.add("sampled", params.sampling());
     return totals;
   }
 
@@ -67,10 +65,10 @@ final class ClauseStatsReport {
     NamedList<Object> tag = new SimpleOrderedMap<>();
     tag.add("collected", totals.collected().wireName());
     tag.add("basis", "score");
-    tag.add("docCount", extrapolatedCount(totals.docCount()));
-    tag.add("docShare", ratio((double) totals.docCount() * factor(), (double) stats.matchedDocs()));
+    tag.add("docCount", totals.docCount());
+    tag.add("docShare", ratio((double) totals.docCount(), (double) stats.matchedDocs()));
     if (totals.collected() == CollectMode.SCORE && scoresComparable) {
-      tag.add("scoreSum", extrapolated(totals.scoreSum()));
+      tag.add("scoreSum", round(totals.scoreSum()));
       tag.add("scoreShare", ratio(totals.scoreSum(), totalScore()));
       tag.add("scoreMax", totals.scoreMax());
       tag.add("scoreMean", round(mean(totals)));
@@ -94,10 +92,9 @@ final class ClauseStatsReport {
     List<TagTotals> scored = members.stream().filter(ClauseStatsReport::scored).toList();
 
     NamedList<Object> out = new SimpleOrderedMap<>();
-    out.add(
-        "docCountSum", extrapolatedCount(members.stream().mapToLong(TagTotals::docCount).sum()));
+    out.add("docCountSum", members.stream().mapToLong(TagTotals::docCount).sum());
     if (!scored.isEmpty() && scoresComparable) {
-      out.add("scoreSum", extrapolated(scored.stream().mapToDouble(TagTotals::scoreSum).sum()));
+      out.add("scoreSum", round(scored.stream().mapToDouble(TagTotals::scoreSum).sum()));
     }
     return out;
   }
@@ -124,8 +121,7 @@ final class ClauseStatsReport {
     if (!stats.exact()) {
       warnings.add(Warnings.COUNTS_ARE_LOWER_BOUNDS);
     }
-    boolean emptinessExplained =
-        stats.warnings().stream().anyMatch(w -> w.startsWith(Warnings.NON_SCORING_CONTEXT_PREFIX));
+    boolean emptinessExplained = stats.warnings().stream().anyMatch(Warnings::explainsMissingTags);
     if (stats.tags().isEmpty() && stats.matchedDocs() > 0 && !emptinessExplained) {
       warnings.add(Warnings.NO_CLAUSES_INSTRUMENTED);
     }
@@ -141,18 +137,6 @@ final class ClauseStatsReport {
 
   private static boolean scored(TagTotals totals) {
     return totals.collected() == CollectMode.SCORE;
-  }
-
-  private double factor() {
-    return params.sampling() ? params.extrapolationFactor() : 1.0;
-  }
-
-  private long extrapolatedCount(long count) {
-    return params.sampling() ? Math.round(count * factor()) : count;
-  }
-
-  private double extrapolated(double sum) {
-    return round(sum * factor());
   }
 
   private static double mean(TagTotals totals) {

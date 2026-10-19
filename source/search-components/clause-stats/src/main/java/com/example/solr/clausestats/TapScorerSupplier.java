@@ -13,19 +13,16 @@ final class TapScorerSupplier extends ScorerSupplier {
   private final ScorerSupplier in;
   private final LeafAccumulator accumulator;
   private final CollectMode collect;
-  private final int docBase;
   private final ClauseStatsParams params;
 
   TapScorerSupplier(
       ScorerSupplier in,
       LeafAccumulator accumulator,
       CollectMode collect,
-      int docBase,
       ClauseStatsParams params) {
     this.in = in;
     this.accumulator = accumulator;
     this.collect = collect;
-    this.docBase = docBase;
     this.params = params;
   }
 
@@ -33,12 +30,8 @@ final class TapScorerSupplier extends ScorerSupplier {
   public Scorer get(long leadCost) throws IOException {
     Scorer inner = in.get(leadCost);
     return switch (collect) {
-      case SCORE ->
-          new ScoringTapScorer(
-              inner, accumulator, docBase, params.sampleThreshold(), params.exact());
-      case COUNT ->
-          new CountingTapScorer(
-              inner, accumulator, docBase, params.sampleThreshold(), params.exact());
+      case SCORE -> new ScoringTapScorer(inner, accumulator, params.exact());
+      case COUNT -> new CountingTapScorer(inner, accumulator, params.exact());
     };
   }
 

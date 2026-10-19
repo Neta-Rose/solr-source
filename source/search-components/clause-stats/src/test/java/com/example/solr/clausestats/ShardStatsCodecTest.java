@@ -27,4 +27,13 @@ class ShardStatsCodecTest {
     assertThat(ShardStatsCodec.decode(null)).isEmpty();
     assertThat(ShardStatsCodec.decode("garbage")).isEmpty();
   }
+
+  @Test
+  void aTagWithAnUnreadableModeIsTreatedAsCountOnly() {
+    NamedList<Object> wire = ShardStatsCodec.encode(shard(10, score("a", 3, 1, 1, 1f)));
+    ((NamedList<?>) get(wire, "tags", "a")).setVal(0, null);
+
+    assertThat(ShardStatsCodec.decode(wire).orElseThrow().tags().get("a").collected())
+        .isEqualTo(CollectMode.COUNT);
+  }
 }

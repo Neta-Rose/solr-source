@@ -2,7 +2,6 @@ package com.example.solr.clausestats;
 
 import static com.example.solr.testing.Params.params;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.within;
 
 import com.example.solr.testing.EmbeddedSolrExtension;
 import java.util.LinkedHashMap;
@@ -143,14 +142,10 @@ class FacetOracleIT {
     assertMatchesFacets(terms("alpha", "beta"), "rows", "10", "fq", "category:cat0");
   }
 
-  @ParameterizedTest(name = "fl={0}")
-  @ValueSource(strings = {"id", "id,score"})
-  void aPureFieldSortDeclinesRatherThanDoubleCounting(String fl) {
-    ClauseStatsResponse stats =
-        tapped(disjunction(terms("beta"), "rows", "10", "sort", "num asc", "fl", fl));
-
-    assertThat(stats.tags()).isEmpty();
-    assertThat(stats.warnings()).containsExactly("tag_in_non_scoring_context:beta");
+  @ParameterizedTest(name = "sort={0}")
+  @ValueSource(strings = {"num asc", "num desc, id asc", "id asc"})
+  void fieldSortsCountExactly(String sort) {
+    assertMatchesFacets(terms("alpha", "beta"), "rows", "10", "sort", sort, "fl", "id,score");
   }
 
   @Test
@@ -162,7 +157,7 @@ class FacetOracleIT {
   }
 
   @Test
-  void aQueryResultCacheHitIsReportedRatherThanFabricated() {
+  void aQueryResultCacheHitStillReportsExactCounts() {
     ModifiableSolrParams params =
         params(
             "q", "{!bool should=$c}",
@@ -171,10 +166,9 @@ class FacetOracleIT {
             "rows", "10");
 
     assertThat(tapped(params).docCount("cached")).isEqualTo(Corpus.matching(CORPUS, 5));
-
     ClauseStatsResponse repeat = tapped(params);
-    assertThat(repeat.tags()).isEmpty();
-    assertThat(repeat.warnings()).containsExactly(Warnings.NO_CLAUSES_INSTRUMENTED);
+    assertThat(repeat.docCount("cached")).isEqualTo(Corpus.matching(CORPUS, 5));
+    assertThat(repeat.warnings()).isEmpty();
   }
 
   @ParameterizedTest(name = "{0}")
@@ -203,16 +197,5 @@ class FacetOracleIT {
 
     assertThat(stats.docCount("shared"))
         .isEqualTo(facetCount(base, "content:alpha") + facetCount(base, "content:beta"));
-  }
-
-  @Test
-  void samplingEstimatesCountsAndSharesOfTheWholeResultSet() {
-    ClauseStatsResponse stats =
-        tapped(disjunction(terms("alpha", "always"), "rows", "10", "clauseStats.sample", "0.1"));
-
-    assertThat(stats.total("sampled")).isEqualTo(true);
-    assertThat(stats.docCount("alpha")).isCloseTo(1_000L, within(100L));
-    assertThat(stats.number("alpha", "docShare")).isCloseTo(0.5, within(0.05));
-    assertThat(stats.number("always", "docShare")).isCloseTo(1.0, within(0.1));
   }
 }

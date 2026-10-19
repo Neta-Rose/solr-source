@@ -23,10 +23,13 @@ class ScorerHotPathTest {
 
   static Stream<Arguments> hotMethods() {
     return Stream.of(
-        Arguments.of(ScoringTapScorer.class, "score", "()F"),
-        Arguments.of(CountingTapScorer.class, "score", "()F"),
-        Arguments.of(TapScorer.class, "sampled", "(I)Z"),
-        Arguments.of(Sampling.class, "selects", "(II)Z"));
+        Arguments.of(ScoringTapScorer.class, "record", "(IF)V"),
+        Arguments.of(CountingTapScorer.class, "record", "(IF)V"),
+        Arguments.of(
+            TapScorer.class,
+            "nextDocsAndScores",
+            "(ILorg/apache/lucene/util/Bits;Lorg/apache/lucene/search/DocAndFloatFeatureBuffer;)V"),
+        Arguments.of(TapScorer.class, "score", "()F"));
   }
 
   @ParameterizedTest(name = "{0}.{1}")
@@ -57,16 +60,6 @@ class ScorerHotPathTest {
             Stream.of(TapScorer.class, ScoringTapScorer.class, CountingTapScorer.class)
                 .flatMap(type -> Arrays.stream(type.getDeclaredMethods())))
         .noneMatch(method -> Modifier.isSynchronized(method.getModifiers()));
-  }
-
-  @Test
-  void samplingIsStateless() {
-    assertThat(Sampling.class.getDeclaredFields())
-        .allMatch(
-            field ->
-                Modifier.isStatic(field.getModifiers()) && Modifier.isFinal(field.getModifiers()));
-    assertThat(Sampling.class.getDeclaredMethods())
-        .allMatch(method -> Modifier.isStatic(method.getModifiers()));
   }
 
   private static List<String> scan(Class<?> type, String name, String descriptor)
