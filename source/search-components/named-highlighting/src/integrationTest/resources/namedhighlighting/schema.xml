@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="named-highlighting" version="1.6">
+  <uniqueKey>id</uniqueKey>
+
+  <fieldType name="string" class="solr.StrField" docValues="true"/>
+  <fieldType name="long" class="solr.LongPointField" docValues="true"/>
+  <fieldType name="text" class="solr.TextField" positionIncrementGap="100">
+    <analyzer>
+      <tokenizer class="solr.StandardTokenizerFactory"/>
+      <filter class="solr.LowerCaseFilterFactory"/>
+    </analyzer>
+  </fieldType>
+
+  <field name="_version_" type="long" indexed="true" stored="true"/>
+  <field name="id" type="string" indexed="true" stored="true" required="true"/>
+  <!-- offsets from postings -->
+  <field name="title" type="text" indexed="true" stored="true" storeOffsetsWithPositions="true"/>
+  <!-- offsets from re-analysis -->
+  <field name="content" type="text" indexed="true" stored="true"/>
+  <field name="category" type="string" indexed="true" stored="true"/>
+</schema>

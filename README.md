@@ -7,6 +7,7 @@ Compose SolrCloud for running them. Design decisions and invariants live in
 | Module | Kind | Registered as |
 |---|---|---|
 | [`clause-stats`](source/search-components/clause-stats) | query parser + search component | `{!tap}`, `clauseStats` |
+| [`named-highlighting`](source/search-components/named-highlighting) | query parser + search component | `{!named}`, `highlight` |
 | [`weak-not-query-parser`](source/query-parsers/weak-not-query-parser) | query parser | `{!weakNot}` |
 | [`whitespace-hybrid-tokenizer`](source/tokenizers/whitespace-hybrid-tokenizer) | tokenizer | `whitespaceHybrid` |
 
@@ -129,6 +130,55 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 | `scores_not_comparable_across_shards` | Several shards without a global `statsCache`; all score fields dropped. |
 | `no_clauses_instrumented_possible_cache_hit` | No tags despite matches, usually a `queryResultCache` hit (use `cache=false`). |
 | `tag_in_non_scoring_context:<tag>` | The tag is never scored: in an `fq`/`filter()`, or under a pure field sort. |
+
+## `named-highlighting`: highlights per named query
+
+Name any clause, and get its highlights on their own, next to the usual `highlighting` section.
+One highlighting pass serves both: the stored value, its analysis and the query's matches are
+computed once per document and field, and each name only re-walks its own match positions.
+
+```xml
+<queryParser name="named" class="com.example.solr.namedhighlighting.NamedQParserPlugin"/>
+<!-- replaces the stock component of the same name; every other hl.* behaviour is unchanged -->
+<searchComponent name="highlight" class="com.example.solr.namedhighlighting.NamedHighlightComponent"/>
+```
+
+```
+q={!bool should=$brand should=$color}
+brand={!named name=brand}title:nike content:nike
+color={!named name=color v=$colorQ}           colorQ=content:red
+hl=true&hl.fl=title,content&hl.named=true
+```
+
+The JSON Query DSL works too: `{"named": {"name": "brand", "query": "title:nike"}}`.
+
+**`{!named}` local params:** `name` (required, non-blank), `v` (inner query), `defType` (inner
+parser, default `lucene`). Unless the request has `hl=true&hl.named=true`, `{!named}` parses to the
+inner query itself, so naming clauses costs nothing elsewhere and every other highlighter sees
+exactly the query it would without names.
+
+**Request params:** `hl.named` (default `false`), plus every `hl.*` param of the unified highlighter,
+which applies to the named snippets as it does to the regular ones.
+
+**Response:** `highlighting` is exactly what the stock component returns. `namedHighlighting` holds,
+per document, per name, per field, that name's snippets:
+
+```json
+"namedHighlighting": {
+  "1": {
+    "brand": {"title": ["<em>Nike</em> Air Max"], "content": ["Red running shoes by <em>Nike</em>."]},
+    "color": {"content": ["<em>Red</em> running shoes by Nike."]}
+  }
+}
+```
+
+- A name appears where it has at least one passage, and a document where any name does.
+- Clauses sharing a name highlight together. A name nested inside another also highlights in its
+  parent. `MUST_NOT` clauses never highlight.
+- Names follow `hl.requireFieldMatch`: when it is `false` (the default) a name's terms highlight in
+  every `hl.fl` field, as the regular snippets do.
+- `hl.named=true` needs `hl.method=unified` with weight matches (`hl.weightMatches`,
+  `hl.usePhraseHighlighter`, `hl.highlightMultiTerm`, all on by default); otherwise it is a 400.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 

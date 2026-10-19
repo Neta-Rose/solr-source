@@ -43,7 +43,9 @@
 
   <queryParser name="tap" class="com.example.solr.clausestats.TapQParserPlugin"/>
   <queryParser name="weakNot" class="com.example.solr.weaknot.WeakNotQParserPlugin"/>
+  <queryParser name="named" class="com.example.solr.namedhighlighting.NamedQParserPlugin"/>
   <searchComponent name="clauseStats" class="com.example.solr.clausestats.ClauseStatsComponent"/>
+  <searchComponent name="highlight" class="com.example.solr.namedhighlighting.NamedHighlightComponent"/>
 
   <statsCache class="org.apache.solr.search.stats.ExactStatsCache"/>
 

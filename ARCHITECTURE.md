@@ -123,6 +123,103 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
 - Anything that executes the query a second time within one request (a custom component that
   re-runs `q`) adds to the same request's accumulators.
 
+## named-highlighting
+
+### Prior art
+
+Elasticsearch and OpenSearch report which named queries matched a hit (`matched_queries`, with
+`include_named_queries_score`). They do it by re-running every named query against each hit, and
+they never connect names to highlights. Vespa, Meilisearch, Typesense, Algolia and Tantivy attribute
+highlights to query terms at most. Lucene has the parts: `NamedMatches.wrapQuery` names a clause's
+`Matches`, and the `Matches` tree keeps those names. This module uses them and re-runs nothing.
+
+### Flow
+
+```
+{!named}             NamedMatches.wrapQuery(name, inner), only under hl=true&hl.named=true
+NamedHighlightComponent.getHighlighter   hl.method=unified -> NamedUnifiedSolrHighlighter
+NamedUnifiedSolrHighlighter              hl.named=false: UnifiedSolrHighlighter, untouched
+  highlightFieldsAsObjects(MatchesRecordingQuery(query))
+  per field, per document  NamedFieldHighlighter.highlightFieldForDoc
+    super                  stock pass; the query's Weight.matches records the root Matches
+    groupByName            NamedMatches nodes of that tree, by name
+    per name               OfMatchesIteratorWithSubs over the name's subtree -> passages -> format
+  encode                   per document: fields, plus a namedHighlighting entry
+NamedHighlightComponent  process (non-shard) / finishStage(GET_FIELDS): lift namedHighlighting
+                         out of every document into its own section
+```
+
+### Invariants
+
+- **Search is untouched.** Without `hl=true&hl.named=true` the parser returns the inner query
+  object, so there is no wrapper at all. In a distributed request that includes the shards'
+  `GET_TOP_IDS` phase, which runs with `hl=false`. With names on, Lucene's wrapper is a
+  `FilterWeight` that only overrides `matches`: scorer suppliers, `count` and `isCacheable` are
+  the inner weight's. `namingNeverChangesMatchesOrScores` pins ids and scores.
+- **`highlighting` is the stock section, byte for byte.** Named snippets ride inside each document's
+  summary under `namedHighlighting`, so shards and `HighlightComponent`'s own merge carry them
+  without new code. The node that answers the client lifts them out. That is `process` when not
+  `isShard`, and `finishStage(GET_FIELDS)` on the coordinator. Only a `NamedList` value is lifted,
+  so a field that happens to be called `namedHighlighting` is safe. `DistributedIT` compares both
+  sections against a single core.
+- **One stock pass, then one passage pass per name.** Stored values, analysis (`MemoryIndex`) and
+  `Weight.matches` happen once per document and field. A name costs a walk of its own match
+  positions plus passage building over content that is already loaded.
+- **Fail loudly.** Named highlighting needs `WEIGHT_MATCHES`. If Solr's flags turn it off for a
+  field, or the method isn't unified, the request is a 400. It never answers with a silently
+  empty `namedHighlighting`.
+
+### Why each piece exists
+
+| Piece | Reason |
+|---|---|
+| `MatchesRecordingQuery` + `LastMatches` | `FieldOffsetStrategy.createOffsetsEnumsWeightMatcher` builds the root `Matches`, flattens it into an `OffsetsEnum` and drops it. Wrapping the highlight query records the root at the moment Lucene computes it, for every offset source (postings, term vectors, analysis), without copying Lucene's per-strategy reader setup. The wrapper exists only inside one highlighter instance, which is single-threaded, with the query cache off. |
+| `NamedFieldHighlighter` | `FieldHighlighter.highlightOffsetsEnums` is the passage algorithm; per name it gets an `OffsetsEnum` over the name's subtree, built as Lucene builds the root's, and the field's own scorer, formatter and break iterator. |
+| `CompactPassageScorer` | Lucene's `PassageScorer.score` allocates a `BytesRefHash`, a 32 KB block, for every candidate passage. That was 65% of the bytes of a named request. This scorer finds distinct terms with a reusable open-addressing table and sums them in the same first-occurrence order, so its floats are bit-identical (`CompactPassageScorerTest`, 1000 random passages). It is used only for an exact `PassageScorer`, since a subclass might override `score`. |
+| `MemoizingBreakIterator` | Sentence break iteration was 77% of the CPU of the per-name passes: every name re-runs `preceding`/`following` around the same sentences, and a rule-based iterator rescans text on each call. It is injected under `LengthGoalBreakIterator` through `parseBreakIterator`. It remembers consecutive boundary pairs, so later lookups are a binary search. |
+
+### Traps
+
+- `NamedMatches.NamedQuery` is private and opaque to `WeightedSpanTermExtractor` (`hl.method=original`)
+  and `FieldQuery` (`fastVector`): they would silently highlight nothing under a name. That is why
+  names exist only when this highlighter asks for them.
+- `NamedMatches.getMatches(field)` delegates, and `MatchesIterator.getQuery()` is the leaf query, so
+  the name is visible only at the `Matches` level. Hence the recording of the root, not of offsets.
+- `MatchesUtils.fromSubMatches` streams and filters even a single element; one-clause names skip it.
+- The JDK's `RuleBasedBreakIterator` answers `following(end)`, `preceding(begin)` and
+  `preceding(end)` according to its internal position, against the `BreakIterator` contract.
+  `MemoizingBreakIterator` answers those itself, per contract, and asks its base only
+  `following(x < end)` followed by `previous()`, which are position-independent.
+  `LengthGoalBreakIterator` (any `hl.fragsize > 1`) never passes those edge offsets, so its breaks
+  are unchanged. With `hl.fragsize <= 1` the highlighter calls the base directly, and a one-character
+  match at the very end of a value gets the contract's answer where the JDK's could differ.
+  `MemoizingBreakIteratorTest` checks the contract against an oracle built from the base's boundary
+  set, and checks both length-goal iterators against the unwrapped base.
+- `starts[pairAround(x)]` reads the array reference before `pairAround` may grow it; the property
+  test caught that.
+
+### Cost
+
+One core, 3,000 documents, `rows=20`, `hl.fl=title,content` (postings and analysis offsets),
+`hl.snippets=2`, four named clauses; per request, after warm-up:
+
+| Request | Time | Heap allocated |
+|---|---|---|
+| search only, `hl=false` | 1.0 ms | 336 KB |
+| same, with `hl.named=true` | 1.0 ms | 336 KB |
+| stock unified highlighting | 4.7 ms | 5.7 MB |
+| `hl.named=true` | 6.0 ms | 5.8 MB |
+| without this module: one extra `hl.q` request per name | 18.2 ms | 19.8 MB |
+
+### Known limitations
+
+- Named highlighting is only for the unified highlighter in weight-matches mode. That is where
+  Lucene keeps a `Matches` tree.
+- A clause whose query does not implement `Weight.matches` has no positions to highlight, named or
+  not. Function queries and joins are examples.
+- `freq` is 1 for every match in weight-matches mode, as in Lucene, so passages score by distinct
+  terms and position.
+
 ## weak-not-query-parser
 
 A translator to stock span queries; no custom `Query`, `Weight` or `Scorer`.

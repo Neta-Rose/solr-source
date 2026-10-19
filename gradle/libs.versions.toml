@@ -13,6 +13,7 @@ errorprone = "2.50.0"
 solr-core = { module = "org.apache.solr:solr-core", version.ref = "solr" }
 solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr" }
 lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }
+lucene-highlighter = { module = "org.apache.lucene:lucene-highlighter", version.ref = "lucene" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
 jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }

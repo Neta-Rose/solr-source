@@ -81,4 +81,23 @@ class Conf1Test {
     assertThat(Responses.section(response, "clauseStats", "tags", "category").get("docCount"))
         .isEqualTo(2L);
   }
+
+  @Test
+  void namedHighlightingHighlightsEachNamedClause() {
+    NamedList<Object> response =
+        solr.query(
+            params(
+                "q", "{!bool should=$man should=$dig}",
+                "man", "{!named name=man}body:man",
+                "dig", "{!named name=dig}body:dig",
+                "hl", "true",
+                "hl.fl", "body",
+                "hl.named", "true"));
+
+    assertThat(Responses.section(response, "namedHighlighting", "1", "man").get("body"))
+        .isEqualTo(List.of("iron <em>man</em> is best"));
+    assertThat(Responses.section(response, "namedHighlighting", "2", "dig").get("body"))
+        .isEqualTo(List.of("i love to <em>dig</em> iron"));
+    assertThat(Responses.section(response, "namedHighlighting", "3").get("dig")).isNull();
+  }
 }
