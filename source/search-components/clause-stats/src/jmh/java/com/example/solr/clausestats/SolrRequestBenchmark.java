@@ -4,7 +4,9 @@ import static com.example.solr.testing.Documents.doc;
 import static com.example.solr.testing.Params.params;
 
 import com.example.solr.testing.EmbeddedSolr;
-import java.net.URISyntaxException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.IntStream;
@@ -74,7 +76,14 @@ public class SolrRequestBenchmark {
         .toList();
   }
 
-  private static Path configSet() throws URISyntaxException {
-    return Path.of(SolrRequestBenchmark.class.getClassLoader().getResource("clausestats").toURI());
+  private static Path configSet() throws IOException {
+    Path dir = Files.createTempDirectory("clausestats-conf");
+    for (String file : List.of("schema.xml", "solrconfig.xml")) {
+      try (InputStream in =
+          SolrRequestBenchmark.class.getResourceAsStream("/clausestats/" + file)) {
+        Files.copy(in, dir.resolve(file));
+      }
+    }
+    return dir;
   }
 }

@@ -98,7 +98,7 @@ class ObservationalIT {
     SOLR.inRequest(
         params(),
         request -> {
-          new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty())
+          new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty(), true)
               .installOn(request);
           TapQuery query = tap("t");
 
@@ -119,7 +119,8 @@ class ObservationalIT {
         request -> {
           new ClauseStatsContext(
                   ClauseStatsParams.parse(params(ClauseStatsParams.EXACT, "false")),
-                  Optional.empty())
+                  Optional.empty(),
+                  true)
               .installOn(request);
 
           assertThat(tap("t").createWeight(request.getSearcher(), ScoreMode.TOP_SCORES, 1f))
@@ -135,7 +136,8 @@ class ObservationalIT {
         request -> {
           new ClauseStatsContext(
                   ClauseStatsParams.parse(params(ClauseStatsParams.TAGS, "content.*")),
-                  Optional.empty())
+                  Optional.empty(),
+                  true)
               .installOn(request);
           IndexSearcher searcher = request.getSearcher();
           FixedWeightQuery inner =
@@ -157,7 +159,7 @@ class ObservationalIT {
         params(),
         request -> {
           ClauseStatsContext context =
-              new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty());
+              new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty(), true);
           context.installOn(request);
           IndexSearcher searcher = request.getSearcher();
 

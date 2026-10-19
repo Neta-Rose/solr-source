@@ -141,13 +141,15 @@ overrides the request default). A missing or malformed tag is a 400, whether or 
 | `partial_results` | Some shard hit `timeAllowed` or another limit; counts cover only what was searched. |
 | `unsupported_request:post_filter` | A post filter such as `{!collapse}` reshapes the result set after scoring, so counts would describe documents that are not in the results; none are reported. |
 | `scores_not_comparable_across_shards` | Several shards without a global `statsCache`; all score fields dropped. |
-| `no_clauses_instrumented_possible_cache_hit` | No tags despite matches, usually a `queryResultCache` hit (use `cache=false`). |
+| `no_clauses_instrumented_possible_cache_hit` | No tags despite matches. Only with `exact=false`, where a `queryResultCache` hit leaves nothing to observe. |
 | `tag_in_non_scoring_context:<tag>` | The clause is never scored: it sits in an `fq`, `filter` or `must_not`. |
 
 Any sort (relevance or fields), grouping, `cursorMark`, highlighting, `debugQuery`, `expand`,
-`multiThreaded` and `timeAllowed` are supported. Every match is scored exactly once in the main
-search and only that pass is counted, so a field-sorted request with stats on costs what a
-relevance-sorted one costs anyway.
+`multiThreaded`, `timeAllowed` and cached results are supported. Cost: a relevance-sorted search
+already scores every match, so stats are counted inside it for free. For any other sort, or a
+result served from cache, the search itself is left untouched and one extra pass scores the
+matches (no sorting, no document loading): about +17% on a field-sorted request in the
+benchmark below.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 

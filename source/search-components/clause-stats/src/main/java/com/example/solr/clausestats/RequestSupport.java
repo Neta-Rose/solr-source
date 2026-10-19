@@ -3,8 +3,10 @@ package com.example.solr.clausestats;
 import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.SortField;
 import org.apache.solr.handler.component.ResponseBuilder;
 import org.apache.solr.search.PostFilter;
+import org.apache.solr.search.SortSpec;
 
 /**
  * Decides whether a request's first scoring pass scores every matching document. Only then are the
@@ -24,6 +26,12 @@ final class RequestSupport {
       return Optional.of(POST_FILTER);
     }
     return Optional.empty();
+  }
+
+  static boolean scoresEveryMatch(SortSpec spec) {
+    return spec == null
+        || spec.getSort() == null
+        || spec.getSort().getSort()[0].getType() == SortField.Type.SCORE;
   }
 
   static boolean hasPostFilter(List<Query> filters) {

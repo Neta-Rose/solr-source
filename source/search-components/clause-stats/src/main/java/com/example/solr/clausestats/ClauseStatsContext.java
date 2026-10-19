@@ -16,7 +16,7 @@ import org.apache.solr.request.SolrRequestInfo;
 
 /**
  * The per-request accumulator root, stored in the request context. Each clause is instrumented by
- * the first scoring execution of the request only; later executions (second passes, grouping,
+ * the first scoring execution while instrumenting is on; later executions (second passes, grouping,
  * expand, explain) see the plain inner weight.
  */
 final class ClauseStatsContext {
@@ -29,10 +29,13 @@ final class ClauseStatsContext {
   private final Set<TapQuery> unscored = ConcurrentHashMap.newKeySet();
   private final Set<String> warnings = ConcurrentHashMap.newKeySet();
   private final AtomicLong matched = new AtomicLong(-1);
+  private volatile boolean instrumenting;
 
-  ClauseStatsContext(ClauseStatsParams params, Optional<String> unsupportedReason) {
+  ClauseStatsContext(
+      ClauseStatsParams params, Optional<String> unsupportedReason, boolean instrumenting) {
     this.params = params;
     this.unsupportedReason = unsupportedReason;
+    this.instrumenting = instrumenting;
     unsupportedReason.map(Warnings::unsupportedRequest).ifPresent(warnings::add);
   }
 
@@ -58,7 +61,18 @@ final class ClauseStatsContext {
     return unsupportedReason.isEmpty() && params.tags().selects(clause.tag());
   }
 
+  void startInstrumenting() {
+    instrumenting = true;
+  }
+
+  boolean needsStatsPass() {
+    return params.exact() && unsupportedReason.isEmpty() && matched().isEmpty();
+  }
+
   Optional<ClauseAccumulator> instrument(TapQuery clause, CollectMode collect) {
+    if (!instrumenting) {
+      return Optional.empty();
+    }
     ClauseAccumulator fresh = new ClauseAccumulator(collect);
     return instrumented.putIfAbsent(clause, fresh) == null ? Optional.of(fresh) : Optional.empty();
   }

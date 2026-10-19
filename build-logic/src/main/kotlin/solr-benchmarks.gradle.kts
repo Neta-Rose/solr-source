@@ -19,4 +19,6 @@ jmh {
     iterations = 5
     timeUnit = "ms"
     benchmarkMode = listOf("avgt")
+    providers.gradleProperty("jmhIncludes").orNull?.let { includes.add(it) }
+    providers.gradleProperty("jmhProfilers").orNull?.let { profilers.add(it) }
 }

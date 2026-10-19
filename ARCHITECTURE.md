@@ -49,9 +49,12 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 - Every bug fixed here has a test that fails on the old code, and the `scorerSupplier`,
   `count`, `isCacheable` and batch-scoring traps below were checked the same way, by
   reintroducing them and watching a test fail.
-- **Performance is measured, not asserted.** `ClauseStatsBenchmark` (JMH, 200k documents,
-  10-clause disjunction, exhaustive scoring) on the development container: untapped 7.9 ms,
-  stats off 7.5 ms, `count` 7.6 ms, `score` 8.3 ms, all within run-to-run noise of each other.
+- **Performance is measured, not asserted** (JMH, 200k documents, 10-clause disjunction, on the
+  development container). `ClauseStatsBenchmark`, Lucene only: untapped 7.9 ms, stats off 7.5,
+  `count` 7.6, `score` 8.3, all within noise. `SolrRequestBenchmark`, whole requests, one run:
+  relevance sort 13.0 ms off / 10.2 on (noise); `num desc` 17.4 off / 20.4 on.
+- `ExecutionPlanIT` pins which requests are counted inside the main search; a slower but still
+  correct plan would otherwise pass every other test.
 
 ## clause-stats
 
@@ -59,10 +62,12 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 
 ```
 prepare()            parse params; RequestSupport declines post-filtered requests;
-                     install ClauseStatsContext; add the ScoreEveryMatch post filter (exact mode)
+                     relevance sort: add the ScoreEveryMatch post filter, instrument the main search
+                     any other sort: leave the main search untouched and uninstrumented
 TapQuery.createWeight -> TapWeight -> TapScorerSupplier -> ScoringTapScorer / CountingTapScorer
                      each clause gets its own ClauseAccumulator; one LeafAccumulator per segment
-process()            snapshot -> ShardStats (raw sums)
+process()            no complete pass yet (field sort, cache hit): StatsPass scores query ∩ filters
+                     snapshot -> ShardStats (raw sums)
                      shard request: ShardStatsCodec.encode;  single node: ClauseStatsReport.render
 coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TOP_IDS only)
                      finishStage(GET_FIELDS): reduce(ShardStats::merge) -> ClauseStatsReport.render
@@ -95,14 +100,16 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
   a sorted page, `expand`, explain and highlighting all create later weights and get the plain
   inner weight, so nothing is counted twice. Non-scoring weights are recorded, and a
   `tag_in_non_scoring_context` warning is emitted only for clauses never scored at all.
-- **Every match scored once, whatever the sort.** Taps observe a clause only when it is scored,
-  and with a field sort Lucene scores only documents that can still compete on the field.
-  `ScoreEveryMatch` is a pass-through post filter whose collector asks for `ScoreMode.COMPLETE`,
-  computes each matching document's score once and hands that value to the collectors behind it.
-  It also counts `matchedDocs` itself (first pass only), independent of which result structures
-  Solr populates. Nothing else is forced: no `GET_SCORES` (which made Solr re-score the returned
-  page) and no `needDocSet` bitset, so the cost of stats on any sort is one score per match, the
-  same work a relevance-sorted search already does.
+- **Every match scored exactly once, by the cheapest plan.** Taps observe a clause only when it
+  is scored, so every match must be scored. A relevance-sorted search does that anyway:
+  `ScoreEveryMatch`, a pass-through post filter, makes it exhaustive, computes each score once
+  for the collectors behind it and counts `matchedDocs`. A field-sorted search does not, and
+  forcing scores into it was measured at 3.7x its cost (Solr's own `field, score` sort is as
+  slow): Lucene's field collectors and scoring work against each other. So the main search runs
+  untouched and uninstrumented, and `StatsPass` then scores query ∩ filters once with a
+  collector that only counts, at the cost of a plain scoring pass. The same pass serves
+  `queryResultCache` hits, which never execute the query. Nothing else is forced: no
+  `GET_SCORES` (Solr's page re-scoring) and no `needDocSet` bitset.
 - **Exact or declined.** A post filter such as `{!collapse}` reshapes the result set after
   scoring, so such requests report no tags and `unsupported_request:post_filter`.
 - **Raw sums on the wire, derivation once.** Shards send `docCount`, `scoreSum`, `scoreSumSq`,
@@ -120,12 +127,12 @@ coordinator          handleResponses: ClauseStatsMerger.accept per shard (GET_TO
 |---|---|
 | Block-max WAND skips scoring non-competitive documents | `exact=true`: the `ScoreEveryMatch` collector makes collection exhaustive; `createWeight` throws 500 if a pruning `ScoreMode` still arrives; `setMinCompetitiveScore`/`setTopLevelScoringClause` are swallowed. `exact=false`: no collector, hints pass through, `counts_are_lower_bounds`. |
 | Later passes in one request (grouping, page score filling, `expand`, explain) | Only the first scoring pass is instrumented. |
-| Field sorts score only competitive documents | `ScoreEveryMatch` scores every match once in the main pass. |
+| Field sorts score only competitive documents | The main search is left alone; `StatsPass` scores every match once afterwards. |
 | Post filters (`{!collapse}`) | `unsupported_request:post_filter`, no tags. |
 | `fq`, `filter`, `must_not` clauses are never scored | Untapped, `tag_in_non_scoring_context:<tag>`. |
 | `timeAllowed` or another limit cut the search short | `partial_results`. |
 | A shard sends a malformed payload | Unknown collect modes decode as count-only; non-statistics payloads are ignored. |
-| `queryResultCache` hit: the query never runs | Empty `tags` plus `no_clauses_instrumented_possible_cache_hit`, never fabricated zeros. |
+| `queryResultCache` hit: the query never runs | `StatsPass` runs instead, so cached results get exact statistics. With `exact=false` the tags stay empty with `no_clauses_instrumented_possible_cache_hit`, never fabricated zeros. |
 | Per-shard IDF makes scores incomparable | Score fields dropped and warned unless the coordinator's `statsCache` is non-local. Read from `PluginInfo`, since Solr exposes no configured instance. |
 | Duplicate shard response | 500; a doubled count is never merged. |
 | `GET_FIELDS` responses | Only `PURPOSE_GET_TOP_IDS` executes the query; nothing else is merged. |

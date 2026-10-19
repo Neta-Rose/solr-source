@@ -94,7 +94,7 @@ public class ClauseStatsBenchmark {
       return run();
     }
     SolrQueryRequest request = new SolrQueryRequestBase(null, new ModifiableSolrParams()) {};
-    new ClauseStatsContext(params, Optional.empty()).installOn(request);
+    new ClauseStatsContext(params, Optional.empty(), true).installOn(request);
     SolrRequestInfo.setRequestInfo(new SolrRequestInfo(request, new SolrQueryResponse()));
     try {
       return run();

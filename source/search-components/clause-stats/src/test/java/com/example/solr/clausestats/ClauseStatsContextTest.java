@@ -11,7 +11,8 @@ import org.junit.jupiter.api.Test;
 class ClauseStatsContextTest {
 
   private static ClauseStatsContext context(Optional<String> unsupported, String... requestParams) {
-    return new ClauseStatsContext(ClauseStatsParams.parse(params(requestParams)), unsupported);
+    return new ClauseStatsContext(
+        ClauseStatsParams.parse(params(requestParams)), unsupported, true);
   }
 
   private static TapQuery tap(String tag, String term) {
@@ -78,5 +79,41 @@ class ClauseStatsContextTest {
 
     assertThat(context.observes(tap("content.phrase", "alpha"))).isTrue();
     assertThat(context.observes(tap("recency", "alpha"))).isFalse();
+  }
+
+  @Test
+  void nothingIsInstrumentedUntilInstrumentingStarts() {
+    ClauseStatsContext context =
+        new ClauseStatsContext(ClauseStatsParams.parse(params()), Optional.empty(), false);
+
+    assertThat(context.instrument(tap("a", "alpha"), CollectMode.SCORE)).isEmpty();
+    context.startInstrumenting();
+    assertThat(context.instrument(tap("a", "alpha"), CollectMode.SCORE)).isPresent();
+  }
+
+  @Test
+  void aStatsPassIsNeededUntilAPassHasCountedTheMatches() {
+    ClauseStatsContext context = context(Optional.empty());
+
+    assertThat(context.needsStatsPass()).isTrue();
+    context.matched(42);
+    assertThat(context.needsStatsPass()).isFalse();
+    assertThat(context.matched()).hasValue(42);
+  }
+
+  @Test
+  void onlyTheFirstPassDeterminesTheMatchCount() {
+    ClauseStatsContext context = context(Optional.empty());
+    context.matched(42);
+    context.matched(7);
+
+    assertThat(context.matched()).hasValue(42);
+  }
+
+  @Test
+  void inexactOrDeclinedRequestsNeverRunAStatsPass() {
+    assertThat(context(Optional.empty(), ClauseStatsParams.EXACT, "false").needsStatsPass())
+        .isFalse();
+    assertThat(context(Optional.of(RequestSupport.POST_FILTER)).needsStatsPass()).isFalse();
   }
 }

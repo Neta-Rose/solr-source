@@ -1,5 +1,6 @@
 package com.example.solr.clausestats;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -30,8 +31,12 @@ public final class ClauseStatsComponent extends SearchComponent {
     }
     ClauseStatsParams params = ClauseStatsParams.parse(rb.req.getParams());
     Optional<String> unsupported = RequestSupport.unsupportedReason(rb);
-    new ClauseStatsContext(params, unsupported).installOn(rb.req);
-    if (unsupported.isEmpty() && params.exact()) {
+    boolean singlePass =
+        unsupported.isEmpty()
+            && params.exact()
+            && RequestSupport.scoresEveryMatch(rb.getSortSpec());
+    new ClauseStatsContext(params, unsupported, singlePass || !params.exact()).installOn(rb.req);
+    if (singlePass) {
       List<Query> filters = new ArrayList<>(Optional.ofNullable(rb.getFilters()).orElse(List.of()));
       filters.add(ScoreEveryMatch.INSTANCE);
       rb.setFilters(filters);
@@ -39,21 +44,25 @@ public final class ClauseStatsComponent extends SearchComponent {
   }
 
   @Override
-  public void process(ResponseBuilder rb) {
-    ClauseStatsContext.of(rb.req)
-        .ifPresent(
-            context -> {
-              if (SolrQueryResponse.isPartialResults(rb.rsp.getResponseHeader())) {
-                context.warn(Warnings.PARTIAL_RESULTS);
-              }
-              ShardStats stats =
-                  context.snapshot(context.matched().orElseGet(() -> matchedDocs(rb)));
-              rb.rsp.add(
-                  SECTION,
-                  rb.req.getParams().getBool(ShardParams.IS_SHARD, false)
-                      ? ShardStatsCodec.encode(stats)
-                      : ClauseStatsReport.render(context.params(), stats, 1, true));
-            });
+  public void process(ResponseBuilder rb) throws IOException {
+    Optional<ClauseStatsContext> found = ClauseStatsContext.of(rb.req);
+    if (found.isEmpty()) {
+      return;
+    }
+    ClauseStatsContext context = found.get();
+    if (context.needsStatsPass() && searchedHere(rb)) {
+      context.startInstrumenting();
+      context.matched(StatsPass.run(rb));
+    }
+    if (SolrQueryResponse.isPartialResults(rb.rsp.getResponseHeader())) {
+      context.warn(Warnings.PARTIAL_RESULTS);
+    }
+    ShardStats stats = context.snapshot(context.matched().orElseGet(() -> matchedDocs(rb)));
+    rb.rsp.add(
+        SECTION,
+        rb.req.getParams().getBool(ShardParams.IS_SHARD, false)
+            ? ShardStatsCodec.encode(stats)
+            : ClauseStatsReport.render(context.params(), stats, 1, true));
   }
 
   @Override
@@ -85,6 +94,12 @@ public final class ClauseStatsComponent extends SearchComponent {
   @Override
   public String getDescription() {
     return "Per-clause attribution statistics for {!tap}-tagged query clauses";
+  }
+
+  private static boolean searchedHere(ResponseBuilder rb) {
+    int purpose =
+        rb.req.getParams().getInt(ShardParams.SHARDS_PURPOSE, ShardRequest.PURPOSE_GET_TOP_IDS);
+    return rb.getQuery() != null && (purpose & ShardRequest.PURPOSE_GET_TOP_IDS) != 0;
   }
 
   private static boolean executesQuery(ShardRequest sreq) {

@@ -157,7 +157,7 @@ class FacetOracleIT {
   }
 
   @Test
-  void aQueryResultCacheHitIsReportedRatherThanFabricated() {
+  void aQueryResultCacheHitStillReportsExactCounts() {
     ModifiableSolrParams params =
         params(
             "q", "{!bool should=$c}",
@@ -166,10 +166,9 @@ class FacetOracleIT {
             "rows", "10");
 
     assertThat(tapped(params).docCount("cached")).isEqualTo(Corpus.matching(CORPUS, 5));
-
     ClauseStatsResponse repeat = tapped(params);
-    assertThat(repeat.tags()).isEmpty();
-    assertThat(repeat.warnings()).containsExactly(Warnings.NO_CLAUSES_INSTRUMENTED);
+    assertThat(repeat.docCount("cached")).isEqualTo(Corpus.matching(CORPUS, 5));
+    assertThat(repeat.warnings()).isEmpty();
   }
 
   @ParameterizedTest(name = "{0}")
