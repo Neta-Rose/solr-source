@@ -23,9 +23,7 @@ record PhaseSpec(
     Map<String, SnapshotRef> after,
     Reconcile.Marks marks,
     Optional<String> baseline,
-    Optional<String> index,
-    long expected,
-    long clockFloor) {
+    Optional<MirrorStep> mirror) {
 
   enum Phase {
     MARK(false),
@@ -49,11 +47,63 @@ record PhaseSpec(
     }
   }
 
+  record MirrorStep(long clockFloor, Optional<Built> built) {
+
+    static MirrorStep planned(long clockFloor) {
+      return new MirrorStep(clockFloor, Optional.empty());
+    }
+
+    MirrorStep withBuild(String previous, String name, long documents) {
+      return new MirrorStep(clockFloor, Optional.of(new Built(previous, name, documents)));
+    }
+
+    Built requireBuilt() {
+      return built.orElseThrow(
+          () -> new SolrException(ErrorCode.BAD_REQUEST, "No mirror build to act on"));
+    }
+
+    Map<String, Object> toMap() {
+      Map<String, Object> map = new LinkedHashMap<>();
+      map.put("clockFloor", clockFloor);
+      built.ifPresent(
+          b -> {
+            map.put("previous", b.previous());
+            map.put("built", b.name());
+            map.put("documents", b.documents());
+          });
+      return map;
+    }
+
+    static MirrorStep fromMap(Map<?, ?> map) {
+      long clockFloor = ((Number) map.get("clockFloor")).longValue();
+      Optional<Built> built =
+          Optional.ofNullable((String) map.get("built"))
+              .map(
+                  name ->
+                      new Built(
+                          (String) map.get("previous"),
+                          name,
+                          ((Number) map.get("documents")).longValue()));
+      return new MirrorStep(clockFloor, built);
+    }
+  }
+
+  record Built(String previous, String name, long documents) {
+
+    Built {
+      Names.requireIndexDirectory(previous);
+      Names.requireBuildDirectory(name);
+    }
+
+    String installed() {
+      return Names.installedName(name);
+    }
+  }
+
   PhaseSpec {
     Names.requireToken(job, "job id");
     parts.forEach(part -> Names.requireToken(part.slice(), "source shard"));
     baseline.ifPresent(id -> Names.requireToken(id, "baseline snapshot"));
-    index.ifPresent(Names::requireIndexDirectory);
     parts = List.copyOf(parts);
     before = Map.copyOf(before);
     after = Map.copyOf(after);
@@ -75,28 +125,29 @@ record PhaseSpec(
         plan.routeField(),
         Map.of(),
         Map.of(),
-        new Reconcile.Marks(0, 0, request.clean()),
+        new Reconcile.Marks(0, request.clean()),
         Optional.empty(),
+        Optional.empty());
+  }
+
+  static PhaseSpec forMirrorStep(String job, Phase phase, ReindexRequest request, MirrorStep step) {
+    return new PhaseSpec(
+        job,
+        phase,
+        request,
+        false,
+        List.of(),
         Optional.empty(),
-        0,
-        0);
+        Map.of(),
+        Map.of(),
+        new Reconcile.Marks(0, request.clean()),
+        Optional.empty(),
+        Optional.of(step));
   }
 
   PhaseSpec with(Phase next) {
     return new PhaseSpec(
-        job,
-        next,
-        request,
-        inPlace,
-        parts,
-        routeField,
-        before,
-        after,
-        marks,
-        baseline,
-        index,
-        expected,
-        clockFloor);
+        job, next, request, inPlace, parts, routeField, before, after, marks, baseline, mirror);
   }
 
   PhaseSpec withSnapshots(Map<String, SnapshotRef> nextBefore, Map<String, SnapshotRef> nextAfter) {
@@ -111,9 +162,7 @@ record PhaseSpec(
         nextAfter,
         marks,
         baseline,
-        index,
-        expected,
-        clockFloor);
+        mirror);
   }
 
   PhaseSpec withMarks(Reconcile.Marks nextMarks, Optional<String> nextBaseline) {
@@ -128,12 +177,10 @@ record PhaseSpec(
         after,
         nextMarks,
         nextBaseline,
-        index,
-        expected,
-        clockFloor);
+        mirror);
   }
 
-  PhaseSpec withIndex(String nextIndex, long nextExpected, long nextClockFloor) {
+  PhaseSpec withMirror(MirrorStep step) {
     return new PhaseSpec(
         job,
         phase,
@@ -145,9 +192,12 @@ record PhaseSpec(
         after,
         marks,
         baseline,
-        Optional.of(nextIndex),
-        nextExpected,
-        nextClockFloor);
+        Optional.of(step));
+  }
+
+  MirrorStep mirrorStep() {
+    return mirror.orElseThrow(
+        () -> new SolrException(ErrorCode.BAD_REQUEST, phase + " needs a mirror step"));
   }
 
   ScopeSpec scope(Plan.SourcePart part) {
@@ -188,11 +238,8 @@ record PhaseSpec(
     map.put("before", encode(before));
     map.put("after", encode(after));
     map.put("copyMark", marks.copy());
-    map.put("convergeMark", marks.converge());
     baseline.ifPresent(value -> map.put("baseline", value));
-    index.ifPresent(value -> map.put("index", value));
-    map.put("expected", expected);
-    map.put("clockFloor", clockFloor);
+    mirror.ifPresent(step -> map.put("mirror", step.toMap()));
     return Utils.toJSONString(map);
   }
 
@@ -211,11 +258,9 @@ record PhaseSpec(
         Optional.ofNullable((String) map.get("routeField")),
         decode((Map<String, Map<String, Object>>) map.get("before")),
         decode((Map<String, Map<String, Object>>) map.get("after")),
-        new Reconcile.Marks(number(map, "copyMark"), number(map, "convergeMark"), request.clean()),
+        new Reconcile.Marks(number(map, "copyMark"), request.clean()),
         Optional.ofNullable((String) map.get("baseline")),
-        Optional.ofNullable((String) map.get("index")),
-        number(map, "expected"),
-        number(map, "clockFloor"));
+        Optional.ofNullable((Map<?, ?>) map.get("mirror")).map(MirrorStep::fromMap));
   }
 
   private static long number(Map<String, Object> map, String key) {

@@ -39,13 +39,36 @@ final class SourceRegistry {
                 new Configured(
                     entry.get("zkHost").toString(),
                     Optional.ofNullable(entry.get("user")).map(Object::toString),
-                    Optional.ofNullable(entry.get("password"))
-                        .map(Object::toString)
-                        .map(Secret::new)));
+                    password(name, entry)));
           });
     }
     return new SourceRegistry(
         sources, Boolean.parseBoolean(String.valueOf(args.get(ALLOW_AD_HOC))));
+  }
+
+  private static Optional<Secret> password(String name, NamedList<?> entry) {
+    Optional<String> literal = Optional.ofNullable(entry.get("password")).map(Object::toString);
+    Optional<String> variable = Optional.ofNullable(entry.get("passwordEnv")).map(Object::toString);
+    if (literal.isPresent() && variable.isPresent()) {
+      throw new SolrException(
+          ErrorCode.SERVER_ERROR,
+          "Reindex source '" + name + "' sets both password and passwordEnv");
+    }
+    return variable
+        .map(
+            env ->
+                Optional.ofNullable(System.getenv(env))
+                    .orElseThrow(
+                        () ->
+                            new SolrException(
+                                ErrorCode.SERVER_ERROR,
+                                "Environment variable "
+                                    + env
+                                    + " for reindex source '"
+                                    + name
+                                    + "' is not set")))
+        .or(() -> literal)
+        .map(Secret::new);
   }
 
   SourceSpec resolve(

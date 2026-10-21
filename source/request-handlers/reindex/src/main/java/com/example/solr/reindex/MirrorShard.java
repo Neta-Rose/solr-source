@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
@@ -19,14 +20,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.DirectoryReader;
@@ -65,6 +69,7 @@ final class MirrorShard {
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
   private static final int CHUNK = 1 << 20;
   private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
+  private static final String STAGING = "reindex-staging-";
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -107,84 +112,153 @@ final class MirrorShard {
       throw new SolrException(ErrorCode.BAD_REQUEST, "mirror needs an empty target collection");
     }
     String previous = currentIndexName();
-    String indexName = "index." + timestamp();
-    Path dataDir = Path.of(core.getDataDir());
-    Path destination = dataDir.resolve(indexName);
-    List<Staged> staged = new ArrayList<>();
+    String buildName = "reindex-build." + timestamp();
+    Path dataDir = dataDir();
+    Path destination = dataDir.resolve(buildName);
+    Map<Plan.SourcePart, Path> stagingDirs =
+        spec.parts().stream()
+            .collect(
+                Collectors.toMap(
+                    Function.identity(),
+                    part -> dataDir.resolve(STAGING + spec.job() + "-" + part.slice())));
+    AtomicBoolean failed = new AtomicBoolean();
     try {
       List<CompletableFuture<Staged>> downloads =
-          spec.parts().stream()
+          stagingDirs.entrySet().stream()
               .map(
-                  part ->
+                  entry ->
                       CompletableFuture.supplyAsync(
-                          () ->
-                              stage(
-                                  part,
-                                  dataDir.resolve(
-                                      "reindex-staging-" + spec.job() + "-" + part.slice())),
-                          io))
+                          () -> stage(entry.getKey(), entry.getValue(), failed), io))
               .toList();
-      downloads.forEach(download -> staged.add(Rpc.join(download)));
+      List<Staged> staged = joinAll(downloads, failed);
       long expected = staged.stream().mapToLong(s -> s.manifest().count()).sum();
       if (staged.size() == 1 && staged.getFirst().wholeCommit()) {
-        Files.move(staged.getFirst().directory(), destination);
+        Files.move(staged.getFirst().directory(), destination, StandardCopyOption.ATOMIC_MOVE);
         restamp(destination);
       } else {
         merge(staged, destination);
       }
-      return Map.of("index", indexName, Wire.COUNT, expected, "previous", previous);
+      IOUtils.fsync(dataDir, true);
+      return Map.of("previous", previous, "built", buildName, Wire.COUNT, expected);
     } catch (IOException | RuntimeException e) {
       IOUtils.rm(destination);
       throw e;
     } finally {
-      for (Staged stage : staged) {
-        IOUtils.rm(stage.directory());
-      }
+      IOUtils.rm(stagingDirs.values().toArray(Path[]::new));
     }
   }
 
   private Map<String, Object> install() throws IOException {
+    PhaseSpec.Built built = spec.mirrorStep().requireBuilt();
+    Path dataDir = dataDir();
+    Path installed = dataDir.resolve(built.installed());
+    if (Files.isDirectory(dataDir.resolve(built.name()))) {
+      Files.move(dataDir.resolve(built.name()), installed, StandardCopyOption.ATOMIC_MOVE);
+      IOUtils.fsync(dataDir, true);
+    }
     String previous = currentIndexName();
-    switchTo(spec.index().orElseThrow());
+    switchTo(built.installed());
     long numDocs = documents(true);
-    if (numDocs != spec.expected()) {
+    if (numDocs != built.documents()) {
       switchTo(previous);
       throw new SolrException(
           ErrorCode.SERVER_ERROR,
-          "Installed index holds " + numDocs + " documents, expected " + spec.expected());
+          "Installed index holds " + numDocs + " documents, expected " + built.documents());
     }
-    awaitClock(spec.clockFloor());
+    awaitClock(spec.mirrorStep().clockFloor());
     return Map.of("previous", previous, Wire.COUNT, numDocs);
   }
 
   private Map<String, Object> rollback() throws IOException {
-    String previous = spec.index().orElseThrow();
-    String current = currentIndexName();
-    if (!previous.equals(current)) {
-      switchTo(previous);
-      core.deleteNonSnapshotIndexFiles(Path.of(core.getDataDir()).resolve(current).toString());
+    PhaseSpec.Built built = spec.mirrorStep().requireBuilt();
+    if (!built.previous().equals(currentIndexName())) {
+      switchTo(built.previous());
     }
-    return Map.of("index", previous);
+    removeUnlessCurrent(built.installed());
+    IOUtils.rm(dataDir().resolve(built.name()));
+    return Map.of("index", built.previous());
   }
 
   private Map<String, Object> commit() {
-    String previous = spec.index().orElseThrow();
-    String current = currentIndexName();
-    if (!previous.equals(current)) {
-      try {
-        core.deleteNonSnapshotIndexFiles(Path.of(core.getDataDir()).resolve(previous).toString());
-      } catch (IOException | RuntimeException e) {
-        log.warn("Could not remove the replaced index {} of {}", previous, core.getName(), e);
-      }
+    PhaseSpec.Built built = spec.mirrorStep().requireBuilt();
+    try {
+      removeUnlessCurrent(built.previous());
+    } catch (IOException | RuntimeException e) {
+      log.warn("Could not remove the replaced index {} of {}", built.previous(), core.getName(), e);
     }
-    return Map.of("index", current);
+    return Map.of("index", currentIndexName());
   }
 
-  private Staged stage(Plan.SourcePart part, Path directory) {
+  private void removeUnlessCurrent(String indexName) throws IOException {
+    Path directory = dataDir().resolve(indexName);
+    if (!indexName.equals(currentIndexName()) && Files.isDirectory(directory)) {
+      core.deleteNonSnapshotIndexFiles(directory.toString());
+      IOUtils.rm(directory);
+    }
+  }
+
+  static void sweep(SolrCore core, Duration olderThan) throws IOException {
+    Path dataDir = Path.of(core.getDataDir());
+    if (!Files.isDirectory(dataDir)) {
+      return;
+    }
+    Instant cutoff = Instant.now().minus(olderThan);
+    List<Path> stale;
+    try (Stream<Path> entries = Files.list(dataDir)) {
+      stale =
+          entries
+              .filter(path -> isLeftover(path.getFileName().toString()))
+              .filter(path -> modifiedBefore(path, cutoff))
+              .toList();
+    }
+    for (Path path : stale) {
+      log.info("Removing leftover reindex directory {}", path);
+      IOUtils.rm(path);
+    }
+  }
+
+  private static boolean isLeftover(String name) {
+    return name.startsWith(STAGING) || name.startsWith("reindex-build.");
+  }
+
+  private static boolean modifiedBefore(Path path, Instant cutoff) {
+    try {
+      return Files.getLastModifiedTime(path).toInstant().isBefore(cutoff);
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private static <T> List<T> joinAll(List<CompletableFuture<T>> futures, AtomicBoolean failed) {
+    List<CompletableFuture<T>> watched =
+        futures.stream()
+            .map(
+                future ->
+                    future.whenComplete(
+                        (ignored, error) -> {
+                          if (error != null) {
+                            failed.set(true);
+                          }
+                        }))
+            .toList();
+    CompletableFuture<Void> settled =
+        CompletableFuture.allOf(
+            watched.stream()
+                .map(future -> future.handle((value, error) -> value))
+                .toArray(CompletableFuture[]::new));
+    settled.join();
+    return watched.stream().map(Rpc::join).toList();
+  }
+
+  private Path dataDir() {
+    return Path.of(core.getDataDir());
+  }
+
+  private Staged stage(Plan.SourcePart part, Path directory, AtomicBoolean failed) {
     SnapshotRef snapshot = spec.before().get(part.slice());
     try {
       SegmentManifest manifest = manifest(snapshot, spec.scope(part));
-      download(snapshot, manifest, directory);
+      download(snapshot, manifest, directory, failed);
       return new Staged(snapshot, manifest, directory);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
@@ -198,7 +272,8 @@ final class MirrorShard {
     return SegmentManifest.fromMap(Rpc.map(response));
   }
 
-  private void download(SnapshotRef snapshot, SegmentManifest manifest, Path directory)
+  private void download(
+      SnapshotRef snapshot, SegmentManifest manifest, Path directory, AtomicBoolean failed)
       throws IOException {
     Files.createDirectories(directory);
     Semaphore permits = new Semaphore(Math.max(2, Math.min(32, spec.request().threads())));
@@ -211,12 +286,14 @@ final class MirrorShard {
               .mapToObj(
                   offset ->
                       CompletableFuture.runAsync(
-                          () -> fetchChunk(snapshot, file.getKey(), offset, target, permits), io))
+                          () ->
+                              fetchChunk(snapshot, file.getKey(), offset, target, permits, failed),
+                          io))
               .toArray(CompletableFuture[]::new);
       files.add(
           CompletableFuture.allOf(chunks).thenRunAsync(() -> verify(target, file.getValue()), io));
     }
-    Rpc.join(CompletableFuture.allOf(files.toArray(CompletableFuture[]::new)));
+    joinAll(files, failed);
     try (FSDirectory staged = FSDirectory.open(directory)) {
       staged.sync(manifest.files().keySet());
       staged.syncMetaData();
@@ -224,10 +301,18 @@ final class MirrorShard {
   }
 
   private void fetchChunk(
-      SnapshotRef snapshot, String file, long offset, Path target, Semaphore permits) {
-    cancellation.throwIfCancelled();
+      SnapshotRef snapshot,
+      String file,
+      long offset,
+      Path target,
+      Semaphore permits,
+      AtomicBoolean failed) {
     permits.acquireUninterruptibly();
     try {
+      cancellation.throwIfCancelled();
+      if (failed.get()) {
+        throw new CancellationException("Another transfer of this build failed");
+      }
       ModifiableSolrParams params = new ModifiableSolrParams();
       params.set(Wire.SNAPSHOT, snapshot.id());
       params.set(Wire.FILE, file);
@@ -323,7 +408,8 @@ final class MirrorShard {
 
   private Map<String, String> commitData() {
     UpdateLog updateLog = core.getUpdateHandler().getUpdateLog();
-    long version = updateLog == null ? 0 : updateLog.getVersionInfo().getNewClock();
+    long clock = updateLog == null ? 0 : updateLog.getVersionInfo().getNewClock();
+    long version = Math.max(clock, spec.mirrorStep().clockFloor() + 1);
     return Map.of(
         SolrIndexWriter.COMMIT_TIME_MSEC_KEY, Long.toString(System.currentTimeMillis()),
         SolrIndexWriter.COMMIT_COMMAND_VERSION, Long.toString(version));
@@ -355,12 +441,7 @@ final class MirrorShard {
             ErrorCode.SERVER_ERROR,
             "The target clock is too far behind the source versions; check clock synchronisation");
       }
-      try {
-        Thread.sleep(50);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw new SolrException(ErrorCode.SERVER_ERROR, "Interrupted", e);
-      }
+      Sleeps.sleep(Duration.ofMillis(50), cancellation);
     }
   }
 

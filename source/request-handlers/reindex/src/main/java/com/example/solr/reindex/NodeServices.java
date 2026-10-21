@@ -3,6 +3,8 @@ package com.example.solr.reindex;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -12,6 +14,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.solr.client.solrj.impl.ZkClientClusterStateProvider;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
@@ -27,9 +30,11 @@ final class NodeServices implements Closeable {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
   private static final String KEY = NodeServices.class.getName();
+  private static final Duration REMOTE_IDLE = ReindexRequest.MAX_LEASE.plusHours(1);
+  private static final Duration LEFTOVER_AGE = Duration.ofHours(1);
 
   private final CoreContainer container;
-  private final ExecutorService io = Executors.newThreadPerTaskExecutor(serverThreads());
+  private final ExecutorService io = Executors.newCachedThreadPool(serverThreads("reindex-io-"));
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor(
           new SolrNamedThreadFactory("reindex-housekeeping"));
@@ -46,7 +51,10 @@ final class NodeServices implements Closeable {
         List.of(
             scheduler.scheduleWithFixedDelay(guard(snapshots::expire), 30, 30, TimeUnit.SECONDS),
             scheduler.scheduleWithFixedDelay(guard(tasks::abandonUnwanted), 2, 2, TimeUnit.SECONDS),
-            scheduler.scheduleWithFixedDelay(guard(tasks::evict), 10, 10, TimeUnit.MINUTES));
+            scheduler.scheduleWithFixedDelay(guard(tasks::evict), 10, 10, TimeUnit.MINUTES),
+            scheduler.scheduleWithFixedDelay(guard(this::sweepLeftovers), 15, 60, TimeUnit.MINUTES),
+            scheduler.scheduleWithFixedDelay(
+                guard(this::closeIdleRemotes), 30, 30, TimeUnit.MINUTES));
   }
 
   static NodeServices of(CoreContainer container) {
@@ -93,7 +101,8 @@ final class NodeServices implements Closeable {
 
   void launch(String job, Runnable work) {
     Thread thread =
-        Thread.ofVirtual()
+        Thread.ofPlatform()
+            .daemon(true)
             .name("reindex-job-" + job)
             .unstarted(
                 () -> {
@@ -124,13 +133,56 @@ final class NodeServices implements Closeable {
   }
 
   private RemoteSource remote(SourceSpec spec) {
-    return remotes.computeIfAbsent(spec.connectionKey(), key -> RemoteSource.open(key, io));
+    RemoteSource remote =
+        remotes.computeIfAbsent(spec.connectionKey(), key -> RemoteSource.open(key, io));
+    remote.touch();
+    return remote;
   }
 
-  private static ThreadFactory serverThreads() {
-    ThreadFactory virtual = Thread.ofVirtual().name("reindex-io-", 0).factory();
+  private void closeIdleRemotes() {
+    Instant cutoff = Instant.now().minus(REMOTE_IDLE);
+    remotes.forEach(
+        (key, remote) -> {
+          if (remote.lastUsed().isBefore(cutoff) && remotes.remove(key, remote)) {
+            log.info("Closing idle connection to source cluster {}", key.zkHost().orElse(""));
+            remote.close();
+          }
+        });
+  }
+
+  private void sweepLeftovers() {
+    JobStore store = jobStore();
+    container.getLoadedCoreNames().stream()
+        .filter(name -> !tasks.busy(name))
+        .forEach(
+            name -> {
+              try (SolrCore core = container.getCore(name)) {
+                if (core != null) {
+                  sweep(core, store);
+                }
+              }
+            });
+  }
+
+  private static void sweep(SolrCore core, JobStore store) {
+    String collection = core.getCoreDescriptor().getCollectionName();
+    try {
+      MirrorShard.sweep(core, LEFTOVER_AGE);
+      for (String job : CopyLedger.jobs(core).toList()) {
+        if (!store.ownedBy(collection, job)) {
+          log.info("Removing copy ledger of finished reindex job {} on {}", job, core.getName());
+          CopyLedger.discard(core, job);
+        }
+      }
+    } catch (IOException | RuntimeException e) {
+      log.warn("Could not sweep reindex leftovers on {}", core.getName(), e);
+    }
+  }
+
+  private static ThreadFactory serverThreads(String prefix) {
+    ThreadFactory platform = Thread.ofPlatform().daemon(true).name(prefix, 0).factory();
     return task ->
-        virtual.newThread(
+        platform.newThread(
             () -> {
               ExecutorUtil.setServerThreadFlag(true);
               task.run();
@@ -148,7 +200,18 @@ final class NodeServices implements Closeable {
   }
 
   private record RemoteSource(
-      ZkClientClusterStateProvider provider, HttpJettySolrClient client, ExecutorService io) {
+      ZkClientClusterStateProvider provider,
+      HttpJettySolrClient client,
+      ExecutorService io,
+      AtomicReference<Instant> used) {
+
+    void touch() {
+      used.set(Instant.now());
+    }
+
+    Instant lastUsed() {
+      return used.get();
+    }
 
     static RemoteSource open(SourceSpec spec, ExecutorService io) {
       ZkClientClusterStateProvider provider =
@@ -164,7 +227,8 @@ final class NodeServices implements Closeable {
             .ifPresent(
                 credentials ->
                     builder.withBasicAuthCredentials(credentials.user(), credentials.password()));
-        return new RemoteSource(provider, builder.build(), io);
+        return new RemoteSource(
+            provider, builder.build(), io, new AtomicReference<>(Instant.now()));
       } catch (RuntimeException e) {
         try {
           provider.close();
@@ -176,11 +240,12 @@ final class NodeServices implements Closeable {
     }
 
     ClusterState clusterState() {
+      touch();
       return provider.getClusterState();
     }
 
     Rpc rpc(String handler) {
-      return new Rpc(client, io, handler);
+      return new Rpc(client, io, handler, this::touch);
     }
 
     void close() {

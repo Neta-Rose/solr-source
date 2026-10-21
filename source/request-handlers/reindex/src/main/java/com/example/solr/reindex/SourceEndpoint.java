@@ -7,7 +7,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.Semaphore;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -27,15 +26,12 @@ import org.apache.solr.update.UpdateLog;
 
 final class SourceEndpoint {
 
-  static final int PROTOCOL = 2;
+  static final int PROTOCOL = 3;
   static final int MAX_PAGE_DOCS = 10_000;
   static final int MAX_PAGE_IDS = 100_000;
   static final int MAX_CHUNK = 4 << 20;
-  private static final Duration MIN_LEASE = Duration.ofSeconds(30);
-  private static final Duration MAX_LEASE = Duration.ofHours(6);
 
   private final SourceSnapshots snapshots;
-  private final Semaphore transfers = new Semaphore(32);
 
   SourceEndpoint(SourceSnapshots snapshots) {
     this.snapshots = snapshots;
@@ -75,12 +71,17 @@ final class SourceEndpoint {
         "luceneMajor",
         Version.LATEST.major,
         "unreadableFields",
-        unreadable(schema));
+        unreadable(schema),
+        "versionDocValues",
+        Optional.ofNullable(schema.getFieldOrNull(CommonParams.VERSION_FIELD))
+            .map(SchemaField::hasDocValues)
+            .orElse(false));
   }
 
   private void pin(SolrCore core, SolrParams params, SolrQueryResponse rsp) throws IOException {
     Duration lease = Duration.ofSeconds(params.getLong(Wire.LEASE, 600));
-    if (lease.compareTo(MIN_LEASE) < 0 || lease.compareTo(MAX_LEASE) > 0) {
+    if (lease.compareTo(ReindexRequest.MIN_LEASE) < 0
+        || lease.compareTo(ReindexRequest.MAX_LEASE) > 0) {
       throw new SolrException(ErrorCode.BAD_REQUEST, "Lease out of range: " + lease);
     }
     SourceSnapshot snapshot = snapshots.pin(core, lease);
@@ -181,18 +182,23 @@ final class SourceEndpoint {
     }
     long offset = params.required().getLong(Wire.OFFSET);
     int length = Math.max(0, Math.min(params.required().getInt(Wire.LENGTH), MAX_CHUNK));
-    transfers.acquireUninterruptibly();
-    try (IndexInput input = snapshot.commit().getDirectory().openInput(name, IOContext.READONCE)) {
-      if (offset < 0 || offset > input.length()) {
-        throw new SolrException(ErrorCode.BAD_REQUEST, "Offset " + offset + " outside " + name);
-      }
-      byte[] bytes = new byte[(int) Math.min(length, input.length() - offset)];
-      input.seek(offset);
-      input.readBytes(bytes, 0, bytes.length);
-      rsp.add(Wire.BYTES, bytes);
-    } finally {
-      transfers.release();
-    }
+    rsp.add(
+        Wire.BYTES,
+        snapshots.transfer(
+            pinned -> {
+              try (IndexInput input =
+                  pinned.commit().getDirectory().openInput(name, IOContext.READONCE)) {
+                if (offset < 0 || offset > input.length()) {
+                  throw new SolrException(
+                      ErrorCode.BAD_REQUEST, "Offset " + offset + " outside " + name);
+                }
+                byte[] bytes = new byte[(int) Math.min(length, input.length() - offset)];
+                input.seek(offset);
+                input.readBytes(bytes, 0, bytes.length);
+                return bytes;
+              }
+            },
+            snapshot));
   }
 
   private void use(SolrCore core, SolrParams params, SnapshotAction action) throws IOException {

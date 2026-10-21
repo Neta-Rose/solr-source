@@ -2,7 +2,9 @@ package com.example.solr.reindex;
 
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
+import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.core.SolrCore;
+import org.apache.solr.schema.SchemaField;
 import org.apache.solr.update.processor.DistributedUpdateProcessorFactory;
 import org.apache.solr.update.processor.NoOpDistributingUpdateProcessorFactory;
 import org.apache.solr.update.processor.UpdateRequestProcessorChain;
@@ -12,6 +14,10 @@ final class Preflight {
   private Preflight() {}
 
   static void check(SolrCore core, ReindexRequest request) {
+    SchemaField version = core.getLatestSchema().getFieldOrNull(CommonParams.VERSION_FIELD);
+    if (version == null || !version.hasDocValues()) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "The target _version_ field needs docValues");
+    }
     if (request.mode() == Mode.MIRROR) {
       return;
     }

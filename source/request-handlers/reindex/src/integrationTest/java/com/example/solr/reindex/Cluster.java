@@ -29,6 +29,9 @@ import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
+import org.apache.solr.core.CoreContainer;
+import org.apache.solr.core.SolrCore;
+import org.apache.solr.embedded.JettySolrRunner;
 
 final class Cluster {
 
@@ -195,6 +198,52 @@ final class Cluster {
     return ((Number) map.get(key)).longValue();
   }
 
+  void assertNoLeftovers() throws Exception {
+    Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
+    while (true) {
+      List<String> leftovers = leftovers();
+      if (leftovers.isEmpty()) {
+        return;
+      }
+      if (Instant.now().isAfter(deadline)) {
+        assertThat(leftovers).as("reindex resources left behind").isEmpty();
+      }
+      Thread.sleep(200);
+    }
+  }
+
+  private List<String> leftovers() throws IOException {
+    List<String> leftovers = new ArrayList<>();
+    for (JettySolrRunner node : cluster.getJettySolrRunners()) {
+      CoreContainer container = node.getCoreContainer();
+      NodeServices services = NodeServices.of(container);
+      if (services.snapshots().pinnedCount() > 0) {
+        leftovers.add(node.getNodeName() + " pins " + services.snapshots().pinnedCount());
+      }
+      for (String name : container.getLoadedCoreNames()) {
+        try (SolrCore core = container.getCore(name)) {
+          if (core == null || services.tasks().busy(name)) {
+            continue;
+          }
+          String current = Path.of(core.getIndexDir()).getFileName().toString();
+          try (var entries = Files.list(Path.of(core.getDataDir()))) {
+            entries
+                .filter(Files::isDirectory)
+                .map(path -> path.getFileName().toString())
+                .filter(
+                    file ->
+                        file.startsWith("reindex-build.")
+                            || file.startsWith("reindex-staging-")
+                            || (file.startsWith("index.") && !file.equals(current)))
+                .forEach(file -> leftovers.add(name + "/" + file));
+          }
+          CopyLedger.jobs(core).forEach(job -> leftovers.add(name + "/ledger/" + job));
+        }
+      }
+    }
+    return leftovers;
+  }
+
   void stop() throws Exception {
     try {
       cluster.shutdown();
@@ -213,7 +262,7 @@ final class Cluster {
     }
   }
 
-  private static Path configSet() throws URISyntaxException {
+  static Path configSet() throws URISyntaxException {
     return Path.of(
         Objects.requireNonNull(Cluster.class.getClassLoader().getResource(CONFIG + "/conf"))
             .toURI());

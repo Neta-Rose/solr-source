@@ -26,7 +26,10 @@ class CasWriterIT {
               CasWriter writer = new CasWriter(request.getCore(), Optional.empty(), List.of());
               long mark = writer.mark();
               return writer.upsertSince(
-                  List.of(doc("cas-1", "copied"), doc("cas-2", "copied")), mark, id -> false);
+                  List.of(doc("cas-1", "copied"), doc("cas-2", "copied")),
+                  mark,
+                  id -> false,
+                  CasWriterIT::unrecorded);
             });
     solr.client().commit(solr.collection());
 
@@ -49,7 +52,11 @@ class CasWriterIT {
             new ModifiableSolrParams(),
             request ->
                 new CasWriter(request.getCore(), Optional.empty(), List.of())
-                    .upsertSince(List.of(doc("cas-3", "copied")), mark, id -> false));
+                    .upsertSince(
+                        List.of(doc("cas-3", "copied")),
+                        mark,
+                        id -> false,
+                        CasWriterIT::unrecorded));
     solr.client().commit(solr.collection());
 
     assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
@@ -71,7 +78,11 @@ class CasWriterIT {
             new ModifiableSolrParams(),
             request ->
                 new CasWriter(request.getCore(), Optional.empty(), List.of())
-                    .upsertSince(List.of(doc("cas-4", "copied")), mark, id -> id.equals("cas-4")));
+                    .upsertSince(
+                        List.of(doc("cas-4", "copied")),
+                        mark,
+                        id -> id.equals("cas-4"),
+                        CasWriterIT::unrecorded));
     solr.client().commit(solr.collection());
 
     assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
@@ -105,7 +116,11 @@ class CasWriterIT {
         new ModifiableSolrParams(),
         request -> {
           CasWriter writer = new CasWriter(request.getCore(), Optional.of("enrich"), List.of());
-          return writer.upsertSince(List.of(doc("cas-7", "Enriched")), writer.mark(), id -> false);
+          return writer.upsertSince(
+              List.of(doc("cas-7", "Enriched")),
+              writer.mark(),
+              id -> false,
+              CasWriterIT::unrecorded);
         });
     solr.client().commit(solr.collection());
 
@@ -124,7 +139,11 @@ class CasWriterIT {
             new ModifiableSolrParams(),
             request ->
                 new CasWriter(request.getCore(), Optional.empty(), List.of())
-                    .upsertSince(List.of(doc("cas-8", "copied")), mark, id -> true));
+                    .upsertSince(
+                        List.of(doc("cas-8", "copied")),
+                        mark,
+                        id -> true,
+                        CasWriterIT::unrecorded));
     solr.client().commit(solr.collection());
 
     assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
@@ -163,7 +182,8 @@ class CasWriterIT {
           SolrInputDocument document = doc("cas-11", "fresh");
           document.addField("category", "dropped");
           document.addField("everything", "stale copy");
-          return writer.upsertSince(List.of(document), writer.mark(), id -> false);
+          return writer.upsertSince(
+              List.of(document), writer.mark(), id -> false, CasWriterIT::unrecorded);
         });
     solr.client().commit(solr.collection());
 
@@ -176,6 +196,8 @@ class CasWriterIT {
                 .getNumFound())
         .isZero();
   }
+
+  private static void unrecorded(String id, long version) {}
 
   private static boolean exists(String id) throws Exception {
     return solr.client().getById(solr.collection(), id) != null;

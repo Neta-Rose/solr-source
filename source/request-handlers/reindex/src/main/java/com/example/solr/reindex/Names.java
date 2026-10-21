@@ -11,6 +11,7 @@ final class Names {
   private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9._-]{0,127}");
   private static final Pattern HANDLER = Pattern.compile("/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*");
   private static final Pattern INDEX = Pattern.compile("index(\\.[0-9]{1,20})?");
+  private static final Pattern BUILD = Pattern.compile("reindex-build\\.[0-9]{1,20}");
   private static final Pattern INDEX_FILE =
       Pattern.compile("segments_[0-9a-z]+|" + IndexFileNames.CODEC_FILE_PATTERN.pattern());
 
@@ -26,6 +27,14 @@ final class Names {
 
   static String requireIndexDirectory(String value) {
     return require(value, INDEX, "index directory");
+  }
+
+  static String requireBuildDirectory(String value) {
+    return require(value, BUILD, "build directory");
+  }
+
+  static String installedName(String build) {
+    return "index" + requireBuildDirectory(build).substring(build.indexOf('.'));
   }
 
   static Path resolveIndexFile(Path directory, String file) {

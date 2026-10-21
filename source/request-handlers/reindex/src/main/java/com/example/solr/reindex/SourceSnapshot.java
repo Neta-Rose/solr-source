@@ -3,6 +3,8 @@ package com.example.solr.reindex;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -33,7 +35,13 @@ final class SourceSnapshot {
   private final boolean blocks;
   private final int createdMajor;
   private final Duration lease;
-  private final ConcurrentMap<String, Scope> scopes = new ConcurrentHashMap<>();
+  private final Map<String, Scope> scopes =
+      new LinkedHashMap<>(MAX_SCOPES, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Scope> eldest) {
+          return size() > MAX_SCOPES;
+        }
+      };
   private final ConcurrentMap<String, FixedBitSet> ranges = new ConcurrentHashMap<>();
   private final AtomicReference<Instant> touched = new AtomicReference<>(Instant.now());
   private final AtomicInteger references = new AtomicInteger(1);
@@ -146,16 +154,18 @@ final class SourceSnapshot {
   }
 
   Scope scope(ScopeSpec spec) {
-    Scope cached = scopes.get(spec.key());
-    if (cached != null) {
-      return cached;
-    }
-    if (scopes.size() >= MAX_SCOPES) {
-      throw new SolrException(ErrorCode.BAD_REQUEST, "Too many distinct scopes on snapshot " + id);
+    String key = spec.key();
+    synchronized (scopes) {
+      Scope cached = scopes.get(key);
+      if (cached != null) {
+        return cached;
+      }
     }
     Scope computed = computeScope(spec);
-    Scope raced = scopes.putIfAbsent(spec.key(), computed);
-    return raced == null ? computed : raced;
+    synchronized (scopes) {
+      Scope raced = scopes.putIfAbsent(key, computed);
+      return raced == null ? computed : raced;
+    }
   }
 
   private Scope computeScope(ScopeSpec spec) {

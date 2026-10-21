@@ -131,11 +131,10 @@ class RequestAndSpecTest {
             Optional.of("tenant_s"),
             Map.of("shard1", snapshot),
             Map.of("shard1", snapshot),
-            new Reconcile.Marks(10, 20, true),
+            new Reconcile.Marks(10, true),
             Optional.of("baseline-1"),
-            Optional.of("index.1"),
-            7,
-            99);
+            Optional.of(
+                PhaseSpec.MirrorStep.planned(99).withBuild("index", "reindex-build.20240101", 7)));
     assertThat(PhaseSpec.fromJson(spec.toJson(), REGISTRY)).isEqualTo(spec);
   }
 
@@ -151,13 +150,15 @@ class RequestAndSpecTest {
                 Optional.empty(),
                 Map.of(),
                 Map.of(),
-                new Reconcile.Marks(0, 0, false),
+                new Reconcile.Marks(0, false),
                 Optional.empty(),
-                Optional.of("index.1"),
-                0,
-                0)
+                Optional.of(
+                    PhaseSpec.MirrorStep.planned(0).withBuild("index", "reindex-build.1", 5)))
             .toJson();
-    assertThatThrownBy(() -> PhaseSpec.fromJson(json.replace("index.1", "../../x"), REGISTRY))
+    assertThatThrownBy(
+            () -> PhaseSpec.fromJson(json.replace("reindex-build.1", "../../x"), REGISTRY))
+        .isInstanceOf(SolrException.class);
+    assertThatThrownBy(() -> PhaseSpec.fromJson(json.replace("\"index\"", "\"tlog\""), REGISTRY))
         .isInstanceOf(SolrException.class);
   }
 
@@ -197,6 +198,9 @@ class RequestAndSpecTest {
                     .as(name)
                     .isInstanceOf(SolrException.class));
     assertThat(Names.requireIndexDirectory("index.20240101")).isEqualTo("index.20240101");
+    assertThat(Names.installedName("reindex-build.20240101")).isEqualTo("index.20240101");
+    assertThatThrownBy(() -> Names.installedName("index.20240101"))
+        .isInstanceOf(SolrException.class);
     assertThatThrownBy(() -> Names.requireIndexDirectory("tlog")).isInstanceOf(SolrException.class);
   }
 

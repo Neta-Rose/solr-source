@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -14,14 +15,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.lucene.index.Term;
+import org.apache.solr.common.SolrException;
+import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.SolrInputDocument;
+import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.ExecutorUtil;
 import org.apache.solr.common.util.NamedList;
@@ -29,6 +33,7 @@ import org.apache.solr.common.util.SolrNamedThreadFactory;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.schema.IndexSchema;
 import org.apache.solr.search.SolrIndexSearcher;
+import org.apache.solr.update.UpdateLog;
 import org.apache.solr.util.RefCounted;
 
 final class ReprocessShard {
@@ -36,6 +41,10 @@ final class ReprocessShard {
   private static final int ID_PAGE = 50_000;
   private static final int SAMPLE = 20;
   private static final int MAX_RECHECK = 100_000;
+  private static final long ABSENT = -1;
+  private static final int WRITERS_PER_CORE = 2;
+  private static final int DELETES_BY_QUERY_KEPT = 100;
+  private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -76,16 +85,49 @@ final class ReprocessShard {
   }
 
   private Map<String, Object> mark() throws IOException {
-    long mark = writer.mark();
-    writer.commitLocally();
-    SourceSnapshot baseline = snapshots.pin(core, spec.request().lease());
-    return Map.of("mark", mark, "baseline", baseline.id());
+    Instant deadline = Instant.now().plus(MAX_CLOCK_WAIT);
+    while (true) {
+      long mark = writer.mark();
+      writer.commitLocally();
+      SourceSnapshot baseline = snapshots.pin(core, spec.request().lease());
+      if (baseline.maxVersion() < mark) {
+        return Map.of("mark", mark, "baseline", baseline.id());
+      }
+      snapshots.release(baseline.id());
+      if (Instant.now().isAfter(deadline)) {
+        throw new SolrException(
+            ErrorCode.SERVER_ERROR,
+            "The clock of "
+                + core.getName()
+                + " is behind versions already in its index;"
+                + " check clock synchronisation");
+      }
+      Sleeps.sleep(Duration.ofMillis(100), cancellation);
+    }
   }
 
-  private Map<String, Object> copy() {
+  private Map<String, Object> copy() throws IOException {
+    if (spec.inPlace()) {
+      return copy(page -> writer.upsertExact(page));
+    }
     Predicate<String> existedAtMark = existedAtBaseline();
     long mark = spec.marks().copy();
-    int threads = spec.request().threads();
+    try (CopyLedger ledger = CopyLedger.create(core, spec.job())) {
+      Map<String, Object> result =
+          copy(page -> writer.upsertSince(documents(page), mark, existedAtMark, ledger::record));
+      ledger.seal();
+      return result;
+    } catch (IOException | RuntimeException e) {
+      CopyLedger.discard(core, spec.job());
+      throw e;
+    }
+  }
+
+  private Map<String, Object> copy(PageWriter pageWriter) {
+    int threads =
+        Math.min(
+            spec.request().threads(),
+            WRITERS_PER_CORE * Runtime.getRuntime().availableProcessors());
     ExecutorService writers =
         ExecutorUtil.newMDCAwareFixedThreadPool(
             threads, new SolrNamedThreadFactory("reindex-write"));
@@ -98,11 +140,7 @@ final class ReprocessShard {
           Pipeline.run(
               pages,
               threads,
-              page ->
-                  progress.record(
-                      spec.inPlace()
-                          ? writer.upsertExact(page)
-                          : writer.upsertSince(documents(page), mark, existedAtMark)),
+              page -> progress.record(pageWriter.write(page)),
               io,
               writers,
               cancellation));
@@ -114,19 +152,21 @@ final class ReprocessShard {
 
   private Map<String, Object> converge() throws IOException {
     Reconcile.Marks marks = spec.marks();
-    Predicate<String> existedAtMark = existedAtBaseline();
-    Batch<String> refreshes =
-        new Batch<>(spec.request().batchSize(), ids -> upsertFromAfter(ids, existedAtMark));
-    Batch<IdVersion> gone =
-        new Batch<>(spec.request().batchSize(), batch -> settleGone(batch, existedAtMark));
-    try (TargetIds target = new TargetIds(core, targetScope())) {
-      Reconcile.join(target.iterator(io), ids(spec.before()), ids(spec.after()))
+    Predicate<String> deletedSinceMark = deletedSinceMark();
+    Batch<IdVersion> refreshes =
+        new Batch<>(spec.request().batchSize(), batch -> replaceFromAfter(batch));
+    Batch<IdVersion> gone = new Batch<>(spec.request().batchSize(), this::deleteGone);
+    try (CopyLedger.Reader copied = CopyLedger.open(core, spec.job());
+        TargetIds target = TargetIds.committed(core, targetScope())) {
+      Reconcile.join(target.iterator(io), ids(spec.before()), ids(spec.after()), copied)
           .forEach(
               row -> {
                 cancellation.throwIfCancelled();
                 progress.compared.increment();
-                if (marks.refresh(row) || (marks.missing(row) && !deletedLive(row.id()))) {
-                  refreshes.add(row.id());
+                if (marks.refresh(row)) {
+                  refreshes.add(new IdVersion(row.id(), row.target().orElseThrow()));
+                } else if (marks.missing(row) && !deletedSinceMark.test(row.id())) {
+                  refreshes.add(new IdVersion(row.id(), ABSENT));
                 } else if (marks.goneAtSource(row)) {
                   gone.add(new IdVersion(row.id(), row.target().orElseThrow()));
                 }
@@ -134,51 +174,112 @@ final class ReprocessShard {
     }
     refreshes.flush();
     gone.flush();
+    replayDeletesByQuery();
     return progress.toMap();
   }
 
-  private void upsertFromAfter(List<String> ids, Predicate<String> existedAtMark)
-      throws IOException {
-    List<SolrInputDocument> found = fetch(ids, spec.after());
-    progress.fetched.add(found.size());
-    progress.record(writer.upsertSince(found, spec.marks().converge(), existedAtMark));
+  private void replaceFromAfter(List<IdVersion> expected) throws IOException {
+    Map<String, Long> versions =
+        expected.stream().collect(Collectors.toMap(IdVersion::id, IdVersion::version));
+    String key = core.getLatestSchema().getUniqueKeyField().getName();
+    List<StoredDocuments.Versioned> replacements =
+        fetch(List.copyOf(versions.keySet()), spec.after()).stream()
+            .map(
+                doc ->
+                    new StoredDocuments.Versioned(
+                        doc, versions.get(doc.getFieldValue(key).toString())))
+            .toList();
+    progress.fetched.add(replacements.size());
+    progress.record(writer.upsertExact(replacements));
   }
 
-  private void settleGone(List<IdVersion> candidates, Predicate<String> existedAtMark)
-      throws IOException {
-    List<SolrInputDocument> stillThere =
-        fetch(candidates.stream().map(IdVersion::id).toList(), spec.after());
-    String key = core.getLatestSchema().getUniqueKeyField().getName();
-    Set<String> refreshed = new HashSet<>();
-    stillThere.forEach(doc -> refreshed.add(doc.getFieldValue(key).toString()));
-    if (!stillThere.isEmpty()) {
-      progress.record(writer.upsertSince(stillThere, spec.marks().converge(), existedAtMark));
-    }
-    List<IdVersion> remaining =
-        candidates.stream().filter(entry -> !refreshed.contains(entry.id())).toList();
-    Set<String> alive = existing(remaining.stream().map(IdVersion::id).toList(), spec.after());
+  private void deleteGone(List<IdVersion> candidates) throws IOException {
+    Set<String> alive = existing(candidates.stream().map(IdVersion::id).toList(), spec.after());
     progress.recordDeletes(
         writer.delete(
-            remaining.stream().filter(entry -> !alive.contains(entry.id())).toList(),
-            version -> !spec.marks().liveOnTarget(version)));
+            candidates.stream().filter(entry -> !alive.contains(entry.id())).toList(),
+            version -> true));
+  }
+
+  private void replayDeletesByQuery() throws IOException {
+    List<UpdateLog.DBQ> newer = deletesByQuerySinceMark();
+    if (newer.isEmpty()) {
+      return;
+    }
+    UpdateLog updateLog = core.getUpdateHandler().getUpdateLog();
+    updateLog.openRealtimeSearcher();
+    for (UpdateLog.DBQ dbq : newer) {
+      ScopeSpec matches =
+          new ScopeSpec(
+              dbq.q,
+              List.of(CommonParams.VERSION_FIELD + ":{" + dbq.version + " TO *]"),
+              Optional.empty(),
+              Optional.empty(),
+              spec.request().now());
+      Batch<IdVersion> owned = new Batch<>(spec.request().batchSize(), this::deleteOwned);
+      try (CopyLedger.Reader copied = CopyLedger.open(core, spec.job());
+          TargetIds target = TargetIds.realtime(core, matches)) {
+        Iterator<IdVersion> none = List.<IdVersion>of().iterator();
+        Reconcile.join(target.iterator(io), none, List.<IdVersion>of().iterator(), copied)
+            .filter(row -> row.target().isPresent() && row.copied().equals(row.target()))
+            .forEach(row -> owned.add(new IdVersion(row.id(), row.target().orElseThrow())));
+      }
+      owned.flush();
+    }
+  }
+
+  private void deleteOwned(List<IdVersion> owned) throws IOException {
+    progress.recordDeletes(writer.delete(owned, version -> true));
+  }
+
+  private List<UpdateLog.DBQ> deletesByQuerySinceMark() {
+    UpdateLog updateLog = core.getUpdateHandler().getUpdateLog();
+    long mark = spec.marks().copy();
+    List<UpdateLog.DBQ> newer = Optional.ofNullable(updateLog.getDBQNewer(mark)).orElse(List.of());
+    List<UpdateLog.DBQ> retained = Optional.ofNullable(updateLog.getDBQNewer(0)).orElse(List.of());
+    boolean historyComplete =
+        core.getStartTimeStamp().toInstant().toEpochMilli() < (mark >>> 20)
+            && (retained.size() < DELETES_BY_QUERY_KEPT || retained.size() > newer.size());
+    if (!newer.isEmpty() && !historyComplete) {
+      throw new SolrException(
+          ErrorCode.SERVER_ERROR,
+          core.getName()
+              + " no longer remembers every delete-by-query issued since the copy"
+              + " began; rerun the job");
+    }
+    return newer;
   }
 
   private Map<String, Object> verify() throws IOException {
     Reconcile.Marks marks = spec.marks();
-    return findings(
-        ids(spec.after()),
-        marks::goneAtSource,
-        row -> marks.missing(row) && !deletedLive(row.id()),
-        spec.after());
+    Predicate<String> deletedSinceMark = deletedSinceMark();
+    try (CopyLedger.Reader copied = spec.inPlace() ? null : CopyLedger.open(core, spec.job())) {
+      return findings(
+          ids(spec.after()),
+          copied == null ? List.<IdVersion>of().iterator() : copied,
+          marks::goneAtSource,
+          row -> marks.missing(row) && !deletedSinceMark.test(row.id()),
+          spec.after());
+    } finally {
+      if (!spec.inPlace()) {
+        CopyLedger.discard(core, spec.job());
+      }
+    }
   }
 
   private Map<String, Object> diff() throws IOException {
     Reconcile.DiffMarks marks = new Reconcile.DiffMarks(spec.marks().copy());
-    return findings(List.<IdVersion>of().iterator(), marks::extra, marks::missing, spec.before());
+    return findings(
+        List.<IdVersion>of().iterator(),
+        List.<IdVersion>of().iterator(),
+        marks::extra,
+        marks::missing,
+        spec.before());
   }
 
   private Map<String, Object> findings(
       Iterator<IdVersion> after,
+      Iterator<IdVersion> copied,
       Predicate<Reconcile.Row> extraRow,
       Predicate<Reconcile.Row> missingRow,
       Map<String, SnapshotRef> authority)
@@ -206,8 +307,8 @@ final class ReprocessShard {
               Set<String> alive = existing(batch, authority);
               batch.stream().filter(id -> !alive.contains(id)).forEach(extra::add);
             });
-    try (TargetIds target = new TargetIds(core, targetScope())) {
-      Reconcile.join(target.iterator(io), ids(spec.before()), after)
+    try (TargetIds target = TargetIds.committed(core, targetScope())) {
+      Reconcile.join(target.iterator(io), ids(spec.before()), after, copied)
           .forEach(
               row -> {
                 cancellation.throwIfCancelled();
@@ -234,18 +335,34 @@ final class ReprocessShard {
     if (suspects.isEmpty()) {
       return List.of();
     }
-    sleep(spec.request().settle());
+    Sleeps.sleep(spec.request().settle(), cancellation);
+    Predicate<String> deletedSinceMark = deletedSinceMark();
+    boolean deletesByQuery = !spec.inPlace() && !deletesByQuerySinceMark().isEmpty();
     List<String> absent =
         suspects.stream()
             .filter(id -> writer.currentVersion(id).filter(version -> version > 0).isEmpty())
-            .filter(id -> !deletedLive(id))
+            .filter(id -> !deletedSinceMark.test(id))
             .toList();
+    if (deletesByQuery) {
+      progress.skipped.add(absent.size());
+      return List.of();
+    }
     Set<String> present = new HashSet<>();
     for (int from = 0; from < absent.size(); from += ID_PAGE) {
       present.addAll(
           existing(absent.subList(from, Math.min(absent.size(), from + ID_PAGE)), authority));
     }
     return absent.stream().filter(present::contains).toList();
+  }
+
+  private Predicate<String> deletedSinceMark() {
+    Predicate<String> existedAtMark = existedAtBaseline();
+    return id ->
+        writer
+                .currentVersion(id)
+                .filter(version -> version < 0 && spec.marks().deletedLive(version))
+                .isPresent()
+            || existedAtMark.test(id);
   }
 
   private Predicate<String> existedAtBaseline() {
@@ -267,13 +384,6 @@ final class ReprocessShard {
         throw new UncheckedIOException(e);
       }
     };
-  }
-
-  private boolean deletedLive(String id) {
-    return writer
-        .currentVersion(id)
-        .filter(version -> version < 0 && spec.marks().liveOnTarget(version))
-        .isPresent();
   }
 
   private ScopeSpec targetScope() {
@@ -405,21 +515,12 @@ final class ReprocessShard {
     return params;
   }
 
-  private static void sleep(Duration duration) {
-    try {
-      Thread.sleep(duration);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new CancellationException("Interrupted");
-    }
-  }
-
   private static final class TargetIds implements Closeable {
     private final RefCounted<SolrIndexSearcher> searcher;
     private final Scope scope;
 
-    TargetIds(SolrCore core, ScopeSpec spec) {
-      this.searcher = core.getSearcher();
+    private TargetIds(SolrCore core, RefCounted<SolrIndexSearcher> searcher, ScopeSpec spec) {
+      this.searcher = searcher;
       try (CoreRequest parser = new CoreRequest(core, spec.asQueryParams(), searcher.get())) {
         this.scope =
             parser.call(() -> Scope.compute(searcher.get(), spec, parser, new HashMap<>()));
@@ -427,6 +528,14 @@ final class ReprocessShard {
         searcher.decref();
         throw e;
       }
+    }
+
+    static TargetIds committed(SolrCore core, ScopeSpec spec) {
+      return new TargetIds(core, core.getSearcher(), spec);
+    }
+
+    static TargetIds realtime(SolrCore core, ScopeSpec spec) {
+      return new TargetIds(core, core.getRealtimeSearcher(), spec);
     }
 
     Iterator<IdVersion> iterator(Executor prefetcher) {
@@ -445,6 +554,11 @@ final class ReprocessShard {
     public void close() {
       searcher.decref();
     }
+  }
+
+  @FunctionalInterface
+  private interface PageWriter {
+    CasWriter.Outcome write(List<StoredDocuments.Versioned> page) throws IOException;
   }
 
   private static final class Batch<T> {

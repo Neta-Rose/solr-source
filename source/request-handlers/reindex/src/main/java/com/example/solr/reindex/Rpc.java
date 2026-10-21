@@ -1,10 +1,10 @@
 package com.example.solr.reindex;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -18,19 +18,29 @@ import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class Rpc {
+
+  private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
   private static final int ATTEMPTS = 4;
 
   private final HttpJettySolrClient client;
   private final Executor io;
   private final String handler;
+  private final Runnable onUse;
 
   Rpc(HttpJettySolrClient client, Executor io, String handler) {
+    this(client, io, handler, () -> {});
+  }
+
+  Rpc(HttpJettySolrClient client, Executor io, String handler, Runnable onUse) {
     this.client = client;
     this.io = io;
     this.handler = handler;
+    this.onUse = onUse;
   }
 
   CompletableFuture<NamedList<Object>> call(
@@ -89,7 +99,9 @@ final class Rpc {
         if (failures + 1 >= ATTEMPTS || !retryable(e)) {
           throw e;
         }
-        sleep(Duration.ofMillis((200L << failures) + ThreadLocalRandom.current().nextLong(100)));
+        log.info("Retrying a reindex call after: {}", Failures.describe(e));
+        Sleeps.sleep(
+            Duration.ofMillis((200L << failures) + ThreadLocalRandom.current().nextLong(100)));
       }
     }
   }
@@ -97,7 +109,7 @@ final class Rpc {
   private static boolean retryable(Throwable error) {
     for (Throwable cause = error; cause != null; cause = cause.getCause()) {
       if (cause instanceof SolrException solr) {
-        return solr.code() >= 500 && solr.code() != ErrorCode.CONFLICT.code;
+        return solr.code() >= ErrorCode.SERVER_ERROR.code;
       }
       if (cause instanceof IOException) {
         return true;
@@ -106,16 +118,8 @@ final class Rpc {
     return false;
   }
 
-  private static void sleep(Duration duration) {
-    try {
-      Thread.sleep(duration);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new CancellationException("Interrupted");
-    }
-  }
-
   private NamedList<Object> send(CoreRef target, String path, ModifiableSolrParams params) {
+    onUse.run();
     try {
       return client.requestWithBaseUrl(
           target.baseUrl(),

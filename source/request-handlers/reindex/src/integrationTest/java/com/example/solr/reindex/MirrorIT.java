@@ -3,6 +3,8 @@ package com.example.solr.reindex;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.stream.IntStream;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
@@ -12,6 +14,7 @@ import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +34,12 @@ class MirrorIT {
     a.index(SOURCE, Corpus.documents(0, SOURCE_DOCS / 2));
     a.index(SOURCE, Corpus.documents(SOURCE_DOCS / 2, SOURCE_DOCS));
     a.deleteByQuery(SOURCE, "num:[0 TO 99]");
+  }
+
+  @AfterEach
+  void leavesNothingBehind() throws Exception {
+    a.assertNoLeftovers();
+    b.assertNoLeftovers();
   }
 
   @AfterAll
@@ -76,6 +85,38 @@ class MirrorIT {
     assertThat(b.count(target, "category:cat-2")).isEqualTo(expected);
     assertDocumentsLiveInTheirOwnShard(target);
     assertThat(readOnly(target)).isFalse();
+  }
+
+  @Test
+  void abortDuringTheBuildLeavesAnEmptyWritableTarget() throws Exception {
+    String target = "abortedmirror";
+    b.create(target, 2, 2);
+    b.reindex(
+        target,
+        "command",
+        "start",
+        "mode",
+        "mirror",
+        "source.zkHost",
+        a.zkHost(),
+        "source.collection",
+        SOURCE,
+        "threads",
+        "1");
+    Instant deadline = Instant.now().plus(Duration.ofMinutes(1));
+    while (!"build".equals(b.status(target).get("phase"))) {
+      assertThat(Instant.now()).isBefore(deadline);
+      Thread.sleep(10);
+    }
+    b.reindex(target, "command", "abort");
+
+    Map<String, Object> status = b.await(target, Duration.ofMinutes(1));
+
+    assertThat(status.get("state")).as("%s", status).isIn("ABORTED", "SUCCEEDED");
+    assertThat(readOnly(target)).isFalse();
+    if ("ABORTED".equals(status.get("state"))) {
+      assertThat(b.count(target, "*:*")).isZero();
+    }
   }
 
   @Test

@@ -32,82 +32,96 @@ class ReconcileTest {
   void joinAlignsEveryIdExactlyOnceInOrder(
       @ForAll("side") Map<String, Long> target,
       @ForAll("side") Map<String, Long> before,
-      @ForAll("side") Map<String, Long> after) {
+      @ForAll("side") Map<String, Long> after,
+      @ForAll("side") Map<String, Long> copied) {
     List<Reconcile.Row> rows =
-        Reconcile.join(iterator(target), iterator(before), iterator(after)).toList();
+        Reconcile.join(iterator(target), iterator(before), iterator(after), iterator(copied))
+            .toList();
     Set<String> expected = new TreeSet<>(SortedIds.ORDER);
     expected.addAll(target.keySet());
     expected.addAll(before.keySet());
     expected.addAll(after.keySet());
+    expected.addAll(copied.keySet());
     assertThat(rows).extracting(Reconcile.Row::id).containsExactlyElementsOf(expected);
     rows.forEach(
         row -> {
           assertThat(row.target()).isEqualTo(Optional.ofNullable(target.get(row.id())));
           assertThat(row.before()).isEqualTo(Optional.ofNullable(before.get(row.id())));
           assertThat(row.after()).isEqualTo(Optional.ofNullable(after.get(row.id())));
+          assertThat(row.copied()).isEqualTo(Optional.ofNullable(copied.get(row.id())));
         });
   }
 
   @Nested
   class ConvergeDecisions {
 
-    private final Reconcile.Marks marks = new Reconcile.Marks(100, 200, false);
-    private final Reconcile.Marks cleaning = new Reconcile.Marks(100, 200, true);
+    private static final long MARK = 100;
+    private final Reconcile.Marks marks = new Reconcile.Marks(MARK, false);
+    private final Reconcile.Marks cleaning = new Reconcile.Marks(MARK, true);
 
     @Test
-    void keepsDocumentsTheSourceStillHas() {
-      Reconcile.Row row = row(Optional.of(50L), Optional.of(1L), Optional.of(1L));
+    void treatsCopyWritesAsOwnedAndEverythingElseAfterTheMarkAsLive() {
+      assertThat(marks.liveOnTarget(row(v(150), v(1), v(1), v(150)))).isFalse();
+      assertThat(marks.liveOnTarget(row(v(160), v(1), v(1), v(150)))).isTrue();
+      assertThat(marks.liveOnTarget(row(v(160), v(1), v(1), none()))).isTrue();
+      assertThat(marks.liveOnTarget(row(v(160), v(1), v(1), v(CopyLedger.SEEN)))).isTrue();
+      assertThat(marks.liveOnTarget(row(v(50), v(1), v(1), none()))).isFalse();
+    }
+
+    @Test
+    void keepsDocumentsTheSourceStillHasUnchanged() {
+      Reconcile.Row row = row(v(150), v(1), v(1), v(150));
+      assertThat(marks.refresh(row)).isFalse();
       assertThat(marks.goneAtSource(row)).isFalse();
       assertThat(cleaning.goneAtSource(row)).isFalse();
-      assertThat(marks.refresh(row)).isFalse();
     }
 
     @Test
-    void sweepsDocumentsTheSourceDeletedDuringTheRun() {
-      assertThat(marks.goneAtSource(row(Optional.of(50L), Optional.of(1L), Optional.empty())))
-          .isTrue();
+    void refreshesCopiesOfDocumentsTheSourceChangedDuringTheRun() {
+      assertThat(marks.refresh(row(v(150), v(1), v(2), v(150)))).isTrue();
+      assertThat(marks.refresh(row(v(50), none(), v(2), none()))).isTrue();
     }
 
     @Test
-    void sweepsCopiesOfDocumentsTheSourceDeletedEvenWhenWrittenAfterTheCopyMark() {
-      assertThat(marks.goneAtSource(row(Optional.of(150L), Optional.of(1L), Optional.empty())))
-          .isTrue();
+    void neverRefreshesALiveTargetWriteMadeDuringTheCopy() {
+      assertThat(marks.refresh(row(v(160), v(1), v(2), v(150)))).isFalse();
+      assertThat(marks.refresh(row(v(160), v(1), v(2), v(CopyLedger.SEEN)))).isFalse();
+    }
+
+    @Test
+    void sweepsCopiesOfDocumentsTheSourceDeletedDuringTheRun() {
+      assertThat(marks.goneAtSource(row(v(150), v(1), none(), v(150)))).isTrue();
+      assertThat(marks.goneAtSource(row(v(50), v(1), none(), none()))).isTrue();
+    }
+
+    @Test
+    void neverSweepsALiveTargetWrite() {
+      Reconcile.Row live = row(v(160), v(1), none(), v(150));
+      assertThat(marks.goneAtSource(live)).isFalse();
+      assertThat(cleaning.goneAtSource(live)).isFalse();
+      assertThat(cleaning.goneAtSource(row(v(160), none(), none(), none()))).isFalse();
     }
 
     @Test
     void keepsTargetOnlyDocumentsUnlessCleaning() {
-      Reconcile.Row row = row(Optional.of(150L), Optional.empty(), Optional.empty());
+      Reconcile.Row row = row(v(50), none(), none(), none());
       assertThat(marks.goneAtSource(row)).isFalse();
       assertThat(cleaning.goneAtSource(row)).isTrue();
     }
 
     @Test
-    void neverTouchesDocumentsChangedOnTheTargetAfterTheConvergeMark() {
-      Reconcile.Row gone = row(Optional.of(250L), Optional.of(1L), Optional.empty());
-      Reconcile.Row changed = row(Optional.of(250L), Optional.of(1L), Optional.of(2L));
-      assertThat(marks.goneAtSource(gone)).isFalse();
-      assertThat(cleaning.goneAtSource(gone)).isFalse();
-      assertThat(marks.refresh(changed)).isFalse();
+    void reportsOnlyDocumentsTheCopyNeverSaw() {
+      assertThat(marks.missing(row(none(), none(), v(1), none()))).isTrue();
+      assertThat(marks.missing(row(none(), v(1), v(1), v(150)))).isFalse();
+      assertThat(marks.missing(row(none(), v(1), v(1), v(CopyLedger.SEEN)))).isFalse();
+      assertThat(marks.missing(row(v(10), none(), v(1), none()))).isFalse();
+      assertThat(marks.missing(row(none(), v(1), none(), none()))).isFalse();
     }
 
     @Test
-    void refreshesDocumentsTheSourceChangedDuringTheRun() {
-      assertThat(marks.refresh(row(Optional.of(50L), Optional.of(1L), Optional.of(2L)))).isTrue();
-      assertThat(marks.refresh(row(Optional.of(50L), Optional.empty(), Optional.of(2L)))).isTrue();
-      assertThat(marks.refresh(row(Optional.empty(), Optional.of(1L), Optional.of(2L)))).isFalse();
-    }
-
-    @Test
-    void reportsDocumentsTheTargetLacks() {
-      assertThat(marks.missing(row(Optional.empty(), Optional.empty(), Optional.of(1L)))).isTrue();
-      assertThat(marks.missing(row(Optional.of(10L), Optional.empty(), Optional.of(1L)))).isFalse();
-      assertThat(marks.missing(row(Optional.empty(), Optional.of(1L), Optional.empty()))).isFalse();
-    }
-
-    @Test
-    void treatsTombstoneVersionsByMagnitude() {
-      assertThat(marks.liveOnTarget(-250)).isTrue();
-      assertThat(marks.liveOnTarget(-150)).isFalse();
+    void treatsTombstonesNewerThanTheMarkAsLiveDeletes() {
+      assertThat(marks.deletedLive(-150)).isTrue();
+      assertThat(marks.deletedLive(-50)).isFalse();
     }
   }
 
@@ -131,15 +145,20 @@ class ReconcileTest {
   }
 
   private static Reconcile.Row row(Optional<Long> target, boolean before, boolean after) {
-    return row(
-        target,
-        before ? Optional.of(1L) : Optional.empty(),
-        after ? Optional.of(1L) : Optional.empty());
+    return row(target, before ? v(1) : none(), after ? v(1) : none(), none());
   }
 
   private static Reconcile.Row row(
-      Optional<Long> target, Optional<Long> before, Optional<Long> after) {
-    return new Reconcile.Row("id", target, before, after);
+      Optional<Long> target, Optional<Long> before, Optional<Long> after, Optional<Long> copied) {
+    return new Reconcile.Row("id", target, before, after, copied);
+  }
+
+  private static Optional<Long> v(long version) {
+    return Optional.of(version);
+  }
+
+  private static Optional<Long> none() {
+    return Optional.empty();
   }
 
   private static Iterator<IdVersion> iterator(Map<String, Long> side) {

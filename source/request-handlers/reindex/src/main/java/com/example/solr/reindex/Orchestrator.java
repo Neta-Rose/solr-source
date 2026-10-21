@@ -3,11 +3,13 @@ package com.example.solr.reindex;
 import java.lang.invoke.MethodHandles;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -18,6 +20,7 @@ import java.util.stream.Stream;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.ClusterState;
+import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
@@ -29,8 +32,10 @@ final class Orchestrator implements Runnable {
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
   private static final Duration POLL = Duration.ofMillis(500);
   private static final Duration SAVE_INTERVAL = Duration.ofSeconds(5);
-  private static final int MAX_POLL_FAILURES = 20;
   private static final Duration BEST_EFFORT_WAIT = Duration.ofSeconds(30);
+  private static final int MAX_POLL_FAILURES = 20;
+  private static final String SUCCEEDED = "succeeded";
+  private static final String FAILED = "failed";
 
   private final JobRecord record;
   private final JobStore store;
@@ -40,6 +45,7 @@ final class Orchestrator implements Runnable {
   private final Supplier<ClusterState> sourceState;
   private final boolean inPlace;
   private final List<Pinned> pinned = new CopyOnWriteArrayList<>();
+  private volatile Optional<Map<String, Object>> abandoned = Optional.empty();
   private volatile Plan plan;
   private volatile Instant lastSave = Instant.EPOCH;
   private volatile Instant lastRenewal = Instant.now();
@@ -57,30 +63,30 @@ final class Orchestrator implements Runnable {
 
   void preflight() {
     Plan current = plan();
-    Map<String, Object> sourceInfo = describeSource(current);
+    Map<String, Object> sourceInfo = describe(source, current.sources().values().iterator().next());
     requireProtocol(sourceInfo, "source");
-    if (!Boolean.TRUE.equals(sourceInfo.get("uniqueKeyIsString"))) {
-      throw new SolrException(ErrorCode.BAD_REQUEST, "The source uniqueKey must be a string field");
-    }
+    require(
+        Boolean.TRUE.equals(sourceInfo.get("uniqueKeyIsString")),
+        "The source uniqueKey must be a string field");
+    require(
+        Boolean.TRUE.equals(sourceInfo.get("versionDocValues")),
+        "The source _version_ field needs docValues");
     if (request().mode() == Mode.MIRROR) {
-      Map<String, Object> targetInfo =
-          Rpc.map(
-              target.callSync(
-                  current.targets().getFirst().leader(),
-                  Command.TARGET_DESCRIBE,
-                  new ModifiableSolrParams()));
-      if (!Objects.equals(sourceInfo.get("schemaHash"), targetInfo.get("schemaHash"))) {
-        throw new SolrException(
-            ErrorCode.BAD_REQUEST, "mirror needs identical schemas on source and target");
-      }
-      boolean onlyNrt =
-          targetState.get().getCollection(record.collection()).getSlices().stream()
-              .flatMap(slice -> slice.getReplicas().stream())
-              .allMatch(replica -> replica.getType() == Replica.Type.NRT);
-      if (!onlyNrt) {
-        throw new SolrException(
-            ErrorCode.BAD_REQUEST, "mirror needs a target collection made of NRT replicas only");
-      }
+      Map<String, Object> targetInfo = describe(target, current.targets().getFirst().leader());
+      require(
+          Objects.equals(sourceInfo.get("schemaHash"), targetInfo.get("schemaHash")),
+          "mirror needs identical schemas on source and target");
+      require(
+          Objects.equals(sourceInfo.get("luceneMajor"), targetInfo.get("luceneMajor")),
+          "mirror needs the same Lucene major version on source and target");
+      DocCollection collection = targetState.get().getCollection(record.collection());
+      Set<String> live = targetState.get().getLiveNodes();
+      require(
+          replicasOf(collection).allMatch(replica -> replica.getType() == Replica.Type.NRT),
+          "mirror needs a target collection made of NRT replicas only");
+      require(
+          replicasOf(collection).allMatch(replica -> replica.isActive(live)),
+          "mirror needs every target replica to be active");
     } else if (!request().allowLossy()
         && sourceInfo.get("unreadableFields") instanceof List<?> lost
         && !lost.isEmpty()) {
@@ -93,36 +99,11 @@ final class Orchestrator implements Runnable {
     }
   }
 
-  private Map<String, Object> describeSource(Plan current) {
-    try {
-      return Rpc.map(
-          source.callSync(
-              current.sources().values().iterator().next(),
-              Command.SOURCE_DESCRIBE,
-              new ModifiableSolrParams()));
-    } catch (RuntimeException e) {
-      throw new SolrException(
-          ErrorCode.BAD_REQUEST,
-          "The source reindex handler "
-              + request().source().handler()
-              + " did not answer: "
-              + Failures.describe(e),
-          e);
-    }
-  }
-
-  void recoverAbandoned(Optional<Map<String, Object>> previous) {
-    previous
-        .filter(map -> JobStore.LOST.equals(map.get(Wire.STATE)))
-        .filter(map -> Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD)))
-        .ifPresent(
-            map -> {
-              log.warn(
-                  "Restoring writes on {} left read-only by lost job {}",
-                  record.collection(),
-                  map.get("id"));
-              setReadOnly(false);
-            });
+  void recoverFrom(Optional<Map<String, Object>> previous) {
+    abandoned =
+        previous
+            .filter(map -> JobStore.LOST.equals(map.get(Wire.STATE)))
+            .filter(map -> Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD)));
   }
 
   @Override
@@ -130,6 +111,7 @@ final class Orchestrator implements Runnable {
     log.info(
         "Reindex job {} started on {}: {}", record.id(), record.collection(), request().toMap());
     try {
+      abandoned.ifPresent(this::recover);
       Map<String, Object> result = request().mode() == Mode.MIRROR ? mirror() : reprocess();
       long missing = total(result, "missing");
       long extra = total(result, "extra");
@@ -148,8 +130,38 @@ final class Orchestrator implements Runnable {
       finish(JobRecord.State.FAILED, Map.of(), Failures.describe(e));
     } finally {
       release();
+      discardLedgers();
       store.release(record.collection(), record.id());
     }
+  }
+
+  private void discardLedgers() {
+    Plan current = plan;
+    if (request().mode() == Mode.REPROCESS && !inPlace && current != null) {
+      abortTargets(current.targets().stream().map(Plan.TargetShard::leader).toList());
+    }
+  }
+
+  private void recover(Map<String, Object> previous) {
+    log.warn(
+        "Recovering {} from lost job {} that held it read-only",
+        record.collection(),
+        previous.get("id"));
+    record.phase("recover");
+    List<Assignment> rollbacks = rollbacksOf(JobRecord.installs(previous));
+    if (!rollbacks.isEmpty()) {
+      Round round = round("recover-rollback", rollbacks, false);
+      if (!round.allSucceeded()) {
+        throw new SolrException(
+            ErrorCode.SERVER_ERROR,
+            "Could not roll back replicas left by lost job "
+                + previous.get("id")
+                + ": "
+                + round.failures()
+                + "; the collection stays read-only until they are repaired");
+      }
+    }
+    setReadOnly(false);
   }
 
   private Map<String, Object> reprocess() {
@@ -157,97 +169,121 @@ final class Orchestrator implements Runnable {
     if (inPlace) {
       commitSource();
       Map<String, SnapshotRef> before = pin(current);
-      Map<String, Mark> none = Map.of();
+      checkRouting(current, before);
       if (request().dryRun()) {
         return summarize(
-            fanOut("diff", leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), none, none)));
+            fanOut("diff", leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), Map.of())));
       }
-      fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), none, none));
-      checkRouting(current, before);
+      fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), Map.of()));
       commitTarget();
       return summarize(
-          fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, before, none, none)));
+          fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, before, Map.of())));
     }
-    Map<String, Mark> copyMarks = marks(current, "mark-copy");
+    Map<String, Mark> marks = marks(current);
     commitSource();
     Map<String, SnapshotRef> before = pin(current);
+    checkRouting(current, before);
     if (request().dryRun()) {
       return summarize(
-          fanOut(
-              "diff",
-              leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), copyMarks, copyMarks)));
+          fanOut("diff", leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), marks)));
     }
-    fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), copyMarks, copyMarks));
-    checkRouting(current, before);
-    Map<String, Mark> convergeMarks = marks(current, "mark-converge");
+    fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), marks));
     settle();
     commitSource();
     Map<String, SnapshotRef> after = pin(current);
     commitTarget();
-    fanOut(
-        "converge",
-        leaders(current, PhaseSpec.Phase.CONVERGE, before, after, copyMarks, convergeMarks));
+    fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
     commitTarget();
     return summarize(
-        fanOut(
-            "verify",
-            leaders(current, PhaseSpec.Phase.VERIFY, before, after, copyMarks, convergeMarks)));
+        fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
   }
 
   private Map<String, Object> mirror() {
     Plan current = plan();
     record.holdReadOnly(true);
     save(true);
-    setReadOnly(true);
+    boolean writable = true;
     try {
+      setReadOnly(true);
       commitSource();
       Map<String, SnapshotRef> snapshots = pin(current);
       long clockFloor =
           snapshots.values().stream().mapToLong(SnapshotRef::maxVersion).max().orElse(0);
-      Map<Assignment, Map<String, Object>> builds =
-          fanOut("build", replicas(current, PhaseSpec.Phase.MIRROR_BUILD, snapshots));
-      Map<Assignment, String> previous =
-          builds.entrySet().stream()
-              .collect(
-                  Collectors.toMap(Map.Entry::getKey, e -> (String) e.getValue().get("previous")));
+      List<Assignment> builds =
+          replicas(current, PhaseSpec.Phase.MIRROR_BUILD, snapshots, clockFloor);
+      Round built = round("build", builds, true);
       List<Assignment> installs =
-          builds.entrySet().stream()
-              .map(
-                  e ->
-                      e.getKey()
-                          .next(
-                              PhaseSpec.Phase.MIRROR_INSTALL,
-                              (String) e.getValue().get("index"),
-                              ((Number) e.getValue().get(Wire.COUNT)).longValue(),
-                              clockFloor))
+          built.succeeded().entrySet().stream()
+              .map(e -> e.getKey().installing(e.getValue()))
               .toList();
-      Map<Assignment, Map<String, Object>> installed;
-      try {
-        installed = fanOut("install", installs);
-      } catch (RuntimeException e) {
-        await("install", installs, false);
-        List<Assignment> rollbacks =
-            previous.entrySet().stream()
-                .map(p -> p.getKey().next(PhaseSpec.Phase.MIRROR_ROLLBACK, p.getValue(), 0, 0))
-                .toList();
-        start("rollback", rollbacks);
-        await("rollback", rollbacks, false);
-        throw e;
+      if (!built.allSucceeded()) {
+        discard(installs);
+        throw built.failure();
       }
-      List<Assignment> cleanups =
-          previous.entrySet().stream()
-              .map(p -> p.getKey().next(PhaseSpec.Phase.MIRROR_COMMIT, p.getValue(), 0, 0))
-              .toList();
-      start("cleanup", cleanups);
-      await("cleanup", cleanups, false);
-      return summarize(installed);
+      record.installs(installs.stream().map(Assignment::toMap).toList());
+      save(true);
+      Round installed = round("install", installs, true);
+      if (!installed.allSucceeded() || !sameReplicas(current)) {
+        writable = discard(installs);
+        throw installed.allSucceeded()
+            ? new SolrException(
+                ErrorCode.SERVER_ERROR, "Target replicas changed while the mirror was installed")
+            : installed.failure();
+      }
+      record.installs(List.of());
+      save(true);
+      Round cleanup = round("cleanup", phase(installs, PhaseSpec.Phase.MIRROR_COMMIT), false);
+      if (!cleanup.allSucceeded()) {
+        log.warn(
+            "Reindex job {} could not remove replaced indexes: {}",
+            record.id(),
+            cleanup.failures());
+      }
+      return summarize(installed.succeeded());
     } finally {
+      if (writable) {
+        restoreWrites();
+      }
+    }
+  }
+
+  private boolean discard(List<Assignment> installs) {
+    Round rollback = round("rollback", phase(installs, PhaseSpec.Phase.MIRROR_ROLLBACK), false);
+    if (rollback.allSucceeded()) {
+      record.installs(List.of());
+      save(true);
+      return true;
+    }
+    log.error(
+        "Reindex job {} could not roll back {}; {} stays read-only",
+        record.id(),
+        rollback.failures(),
+        record.collection());
+    return false;
+  }
+
+  private void restoreWrites() {
+    try {
       if (store.ownedBy(record.collection(), record.id())) {
         setReadOnly(false);
         record.holdReadOnly(false);
         save(true);
       }
+    } catch (RuntimeException e) {
+      log.error(
+          "Reindex job {} could not make {} writable again", record.id(), record.collection(), e);
     }
+  }
+
+  private boolean sameReplicas(Plan current) {
+    DocCollection collection = targetState.get().getCollection(record.collection());
+    Set<String> now = replicasOf(collection).map(Replica::getCoreName).collect(Collectors.toSet());
+    Set<String> planned =
+        current.targets().stream()
+            .flatMap(shard -> shard.replicas().stream())
+            .map(CoreRef::core)
+            .collect(Collectors.toSet());
+    return now.equals(planned);
   }
 
   private Plan plan() {
@@ -264,18 +300,23 @@ final class Orchestrator implements Runnable {
     return current;
   }
 
-  private Map<String, Mark> marks(Plan current, String label) {
-    Map<Assignment, Map<String, Object>> results =
-        fanOut(
-            label, leaders(current, PhaseSpec.Phase.MARK, Map.of(), Map.of(), Map.of(), Map.of()));
+  private Map<String, Mark> marks(Plan current) {
+    Round round =
+        round("mark", leaders(current, PhaseSpec.Phase.MARK, Map.of(), Map.of(), Map.of()), true);
     Map<String, Mark> marks = new LinkedHashMap<>();
-    results.forEach(
-        (assignment, result) -> {
-          Mark mark =
-              new Mark(((Number) result.get("mark")).longValue(), (String) result.get("baseline"));
-          pinned.add(new Pinned(target, assignment.core(), mark.baseline()));
-          marks.put(assignment.shard(), mark);
-        });
+    round
+        .succeeded()
+        .forEach(
+            (assignment, result) -> {
+              Mark mark =
+                  new Mark(
+                      ((Number) result.get("mark")).longValue(), (String) result.get("baseline"));
+              pinned.add(new Pinned(target, assignment.core(), mark.baseline()));
+              marks.put(assignment.shard(), mark);
+            });
+    if (!round.allSucceeded()) {
+      throw round.failure();
+    }
     return marks;
   }
 
@@ -299,6 +340,7 @@ final class Orchestrator implements Runnable {
                               pinned.add(new Pinned(source, core, snapshot.id()));
                               return snapshot;
                             })));
+    settled(calls.values().stream());
     Map<String, SnapshotRef> snapshots = new LinkedHashMap<>();
     calls.forEach((slice, call) -> snapshots.put(slice, Rpc.join(call)));
     if (request().mode() == Mode.REPROCESS
@@ -310,6 +352,7 @@ final class Orchestrator implements Runnable {
   }
 
   private void checkRouting(Plan current, Map<String, SnapshotRef> snapshots) {
+    record.phase("routing");
     current
         .sources()
         .keySet()
@@ -335,9 +378,9 @@ final class Orchestrator implements Runnable {
                         + slice
                         + " holds "
                         + whole
-                        + " documents in scope but only "
+                        + " documents in scope but "
                         + routed
-                        + " route to a target shard; check the route field");
+                        + " route to target shards; check the route field");
               }
             });
   }
@@ -355,16 +398,11 @@ final class Orchestrator implements Runnable {
       PhaseSpec.Phase phase,
       Map<String, SnapshotRef> before,
       Map<String, SnapshotRef> after,
-      Map<String, Mark> copyMarks,
-      Map<String, Mark> convergeMarks) {
+      Map<String, Mark> marks) {
     return current.targets().stream()
         .map(
             shard -> {
-              Optional<Mark> copy = Optional.ofNullable(copyMarks.get(shard.slice()));
-              Optional<Mark> converge = Optional.ofNullable(convergeMarks.get(shard.slice()));
-              Optional<String> baseline =
-                  (phase == PhaseSpec.Phase.COPY || phase == PhaseSpec.Phase.DIFF ? copy : converge)
-                      .map(Mark::baseline);
+              Optional<Mark> mark = Optional.ofNullable(marks.get(shard.slice()));
               return new Assignment(
                   shard.slice(),
                   shard.leader(),
@@ -372,16 +410,14 @@ final class Orchestrator implements Runnable {
                       .withSnapshots(before, after)
                       .withMarks(
                           new Reconcile.Marks(
-                              copy.map(Mark::version).orElse(0L),
-                              converge.map(Mark::version).orElse(0L),
-                              request().clean()),
-                          baseline));
+                              mark.map(Mark::version).orElse(0L), request().clean()),
+                          mark.map(Mark::baseline)));
             })
         .toList();
   }
 
   private List<Assignment> replicas(
-      Plan current, PhaseSpec.Phase phase, Map<String, SnapshotRef> snapshots) {
+      Plan current, PhaseSpec.Phase phase, Map<String, SnapshotRef> snapshots, long clockFloor) {
     return current.targets().stream()
         .flatMap(
             shard ->
@@ -392,61 +428,88 @@ final class Orchestrator implements Runnable {
                                 shard.slice(),
                                 core,
                                 PhaseSpec.of(record.id(), phase, request(), inPlace, shard, current)
-                                    .withSnapshots(snapshots, Map.of()))))
+                                    .withSnapshots(snapshots, Map.of())
+                                    .withMirror(PhaseSpec.MirrorStep.planned(clockFloor)))))
         .toList();
   }
 
-  private Map<Assignment, Map<String, Object>> fanOut(String label, List<Assignment> assignments) {
-    start(label, assignments);
-    Map<Assignment, Status> statuses = await(label, assignments, true);
-    Map<Assignment, Map<String, Object>> results = new LinkedHashMap<>();
-    statuses.forEach((assignment, status) -> results.put(assignment, status.result()));
-    return results;
+  private List<Assignment> rollbacksOf(List<Map<String, Object>> installs) {
+    return installs.stream()
+        .map(
+            install ->
+                new Assignment(
+                    (String) install.get("shard"),
+                    CoreRef.fromMap((Map<?, ?>) install.get("core")),
+                    PhaseSpec.forMirrorStep(
+                        record.id(),
+                        PhaseSpec.Phase.MIRROR_ROLLBACK,
+                        request(),
+                        PhaseSpec.MirrorStep.fromMap((Map<?, ?>) install.get("step")))))
+        .toList();
   }
 
-  private void start(String label, List<Assignment> assignments) {
+  private static List<Assignment> phase(List<Assignment> assignments, PhaseSpec.Phase phase) {
+    return assignments.stream().map(assignment -> assignment.next(phase)).toList();
+  }
+
+  private Map<Assignment, Map<String, Object>> fanOut(String label, List<Assignment> assignments) {
+    Round round = round(label, assignments, true);
+    if (!round.allSucceeded()) {
+      throw round.failure();
+    }
+    return round.succeeded();
+  }
+
+  private Round round(String label, List<Assignment> assignments, boolean failFast) {
     record.phase(label);
     save(true);
     log.info("Reindex job {} entering {}", record.id(), label);
+    Map<Assignment, Status> done = new LinkedHashMap<>();
+    List<Assignment> started = new ArrayList<>();
     List<CompletableFuture<NamedList<Object>>> starts =
-        assignments.stream()
-            .map(
-                a -> {
-                  ModifiableSolrParams params = new ModifiableSolrParams();
-                  params.set(Wire.SPEC, a.spec().toJson());
-                  params.set(Wire.STEP, label);
-                  return target.call(a.core(), Command.TARGET_RUN, params);
-                })
-            .toList();
-    try {
-      starts.forEach(Rpc::join);
-    } catch (RuntimeException e) {
-      abortTargets(assignments);
-      throw e;
+        assignments.stream().map(a -> startOn(a, label)).toList();
+    settled(starts.stream());
+    for (int i = 0; i < assignments.size(); i++) {
+      try {
+        Rpc.join(starts.get(i));
+        started.add(assignments.get(i));
+      } catch (RuntimeException e) {
+        done.put(assignments.get(i), new Status(FAILED, Map.of(), Failures.describe(e)));
+      }
     }
+    if (failFast && !done.isEmpty()) {
+      abortTargets(cores(started));
+    }
+    Optional<CancellationException> cancelled = awaitAll(label, started, done, failFast);
+    return new Round(label, assignments, done, cancelled);
   }
 
-  private Map<Assignment, Status> await(
-      String label, List<Assignment> assignments, boolean failFast) {
+  private CompletableFuture<NamedList<Object>> startOn(Assignment assignment, String label) {
+    ModifiableSolrParams params = new ModifiableSolrParams();
+    params.set(Wire.SPEC, assignment.spec().toJson());
+    params.set(Wire.STEP, label);
+    return target.call(assignment.core(), Command.TARGET_RUN, params);
+  }
+
+  private Optional<CancellationException> awaitAll(
+      String label, List<Assignment> assignments, Map<Assignment, Status> done, boolean failFast) {
     Map<Assignment, Integer> failures = new LinkedHashMap<>();
-    Map<Assignment, Status> done = new LinkedHashMap<>();
-    while (done.size() < assignments.size()) {
-      sleep(POLL);
-      if (failFast && !store.wanted(record.collection(), record.id())) {
-        abortTargets(assignments);
-        throw new CancellationException("Job " + record.id() + " was aborted");
+    Optional<CancellationException> cancelled = Optional.empty();
+    boolean aborted = failFast && done.size() > 0;
+    while (assignments.stream().anyMatch(a -> !done.containsKey(a))) {
+      Sleeps.sleep(POLL);
+      if (cancelled.isEmpty() && failFast) {
+        cancelled = unwanted();
+        if (cancelled.isPresent() && !aborted) {
+          abortTargets(cores(assignments));
+          aborted = true;
+        }
       }
       renewSnapshots();
       Map<Assignment, CompletableFuture<NamedList<Object>>> polls = new LinkedHashMap<>();
       assignments.stream()
           .filter(a -> !done.containsKey(a))
-          .forEach(
-              a -> {
-                ModifiableSolrParams params = new ModifiableSolrParams();
-                params.set(Wire.JOB, record.id());
-                params.set(Wire.STEP, label);
-                polls.put(a, target.call(a.core(), Command.TARGET_STATUS, params));
-              });
+          .forEach(a -> polls.put(a, poll(a, label)));
       for (Map.Entry<Assignment, CompletableFuture<NamedList<Object>>> poll : polls.entrySet()) {
         Assignment assignment = poll.getKey();
         Map<String, Object> status;
@@ -455,32 +518,50 @@ final class Orchestrator implements Runnable {
           failures.remove(assignment);
         } catch (RuntimeException e) {
           if (failures.merge(assignment, 1, Integer::sum) >= MAX_POLL_FAILURES) {
-            if (failFast) {
-              abortTargets(assignments);
-              throw e;
-            }
             done.put(assignment, new Status("unreachable", Map.of(), Failures.describe(e)));
           }
           continue;
         }
         record.shard(assignment.label(), status);
         String state = Objects.toString(status.get(Wire.STATE), "running");
-        if (state.equals("failed")) {
-          String error = Objects.toString(status.get(Wire.ERROR), "unknown error");
-          if (failFast) {
-            abortTargets(assignments);
-            throw new SolrException(
-                ErrorCode.SERVER_ERROR,
-                assignment.label() + " failed during " + label + ": " + error);
+        if (state.equals(FAILED)) {
+          done.put(
+              assignment,
+              new Status(
+                  state, Map.of(), Objects.toString(status.get(Wire.ERROR), "unknown error")));
+          if (failFast && !aborted) {
+            abortTargets(cores(assignments));
+            aborted = true;
           }
-          done.put(assignment, new Status(state, Map.of(), error));
-        } else if (state.equals("succeeded")) {
+        } else if (state.equals(SUCCEEDED)) {
           done.put(assignment, new Status(state, asMap(status.get(Wire.RESULT)), null));
         }
       }
       save(false);
     }
-    return done;
+    return cancelled;
+  }
+
+  private static List<CoreRef> cores(List<Assignment> assignments) {
+    return assignments.stream().map(Assignment::core).toList();
+  }
+
+  private CompletableFuture<NamedList<Object>> poll(Assignment assignment, String label) {
+    ModifiableSolrParams params = new ModifiableSolrParams();
+    params.set(Wire.JOB, record.id());
+    params.set(Wire.STEP, label);
+    return target.call(assignment.core(), Command.TARGET_STATUS, params);
+  }
+
+  private Optional<CancellationException> unwanted() {
+    if (store.wanted(record.collection(), record.id())) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new CancellationException(
+            store.ownedBy(record.collection(), record.id())
+                ? "Job " + record.id() + " was aborted"
+                : "Job " + record.id() + " lost its ZooKeeper ownership"));
   }
 
   private void renewSnapshots() {
@@ -492,12 +573,11 @@ final class Orchestrator implements Runnable {
     renewals = onPinned(Command.SOURCE_RENEW, "Could not renew a snapshot");
   }
 
-  private void abortTargets(List<Assignment> assignments) {
+  private void abortTargets(List<CoreRef> cores) {
     ModifiableSolrParams params = new ModifiableSolrParams();
     params.set(Wire.JOB, record.id());
     awaitQuietly(
-        assignments.stream()
-            .map(Assignment::core)
+        cores.stream()
             .distinct()
             .map(
                 core ->
@@ -508,6 +588,7 @@ final class Orchestrator implements Runnable {
 
   private void commitSource() {
     if (request().commitSource()) {
+      renewSnapshots();
       commit(source, sourceState.get(), request().source().collection(), false);
     }
   }
@@ -515,6 +596,7 @@ final class Orchestrator implements Runnable {
   private void commitTarget() {
     record.phase("commit");
     save(true);
+    renewSnapshots();
     commit(target, targetState.get(), record.collection(), true);
   }
 
@@ -542,8 +624,7 @@ final class Orchestrator implements Runnable {
     params.set("collection", record.collection());
     params.set("readOnly", readOnly);
     String baseUrl =
-        targetState.get().getCollection(record.collection()).getActiveSlices().stream()
-            .flatMap(slice -> slice.getReplicas().stream())
+        replicasOf(targetState.get().getCollection(record.collection()))
             .findFirst()
             .orElseThrow()
             .getBaseUrl();
@@ -555,10 +636,13 @@ final class Orchestrator implements Runnable {
     save(true);
     Instant end = Instant.now().plus(request().settle());
     while (Instant.now().isBefore(end)) {
-      if (!store.wanted(record.collection(), record.id())) {
-        throw new CancellationException("Job " + record.id() + " was aborted");
-      }
-      sleep(POLL);
+      unwanted()
+          .ifPresent(
+              e -> {
+                throw e;
+              });
+      renewSnapshots();
+      Sleeps.sleep(POLL);
     }
   }
 
@@ -589,6 +673,14 @@ final class Orchestrator implements Runnable {
         });
   }
 
+  private static void settled(Stream<? extends CompletableFuture<?>> calls) {
+    CompletableFuture.allOf(
+            calls
+                .map(call -> call.handle((value, error) -> null))
+                .toArray(CompletableFuture[]::new))
+        .join();
+  }
+
   private static void awaitQuietly(Stream<CompletableFuture<Void>> calls) {
     CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new))
         .completeOnTimeout(null, BEST_EFFORT_WAIT.toMillis(), TimeUnit.MILLISECONDS)
@@ -610,6 +702,31 @@ final class Orchestrator implements Runnable {
 
   private ReindexRequest request() {
     return record.request();
+  }
+
+  private Map<String, Object> describe(Rpc rpc, CoreRef core) {
+    try {
+      return Rpc.map(
+          rpc.callSync(
+              core,
+              rpc == source ? Command.SOURCE_DESCRIBE : Command.TARGET_DESCRIBE,
+              new ModifiableSolrParams()));
+    } catch (RuntimeException e) {
+      throw new SolrException(
+          ErrorCode.BAD_REQUEST,
+          "The reindex handler on " + core.core() + " did not answer: " + Failures.describe(e),
+          e);
+    }
+  }
+
+  private static Stream<Replica> replicasOf(DocCollection collection) {
+    return collection.getSlices().stream().flatMap(slice -> slice.getReplicas().stream());
+  }
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, message);
+    }
   }
 
   private static void requireProtocol(Map<String, Object> info, String side) {
@@ -646,20 +763,50 @@ final class Orchestrator implements Runnable {
     return value instanceof NamedList<?> list ? Rpc.map(list) : (Map<String, Object>) value;
   }
 
-  private static void sleep(Duration duration) {
-    try {
-      Thread.sleep(duration);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new CancellationException("Interrupted");
-    }
-  }
-
   private record Mark(long version, String baseline) {}
 
   private record Pinned(Rpc rpc, CoreRef core, String id) {}
 
   private record Status(String state, Map<String, Object> result, String error) {}
+
+  private record Round(
+      String label,
+      List<Assignment> assignments,
+      Map<Assignment, Status> done,
+      Optional<CancellationException> cancelled) {
+
+    boolean allSucceeded() {
+      return cancelled.isEmpty()
+          && assignments.stream()
+              .allMatch(a -> done.containsKey(a) && done.get(a).state().equals(SUCCEEDED));
+    }
+
+    Map<Assignment, Map<String, Object>> succeeded() {
+      Map<Assignment, Map<String, Object>> results = new LinkedHashMap<>();
+      assignments.stream()
+          .filter(a -> done.containsKey(a) && done.get(a).state().equals(SUCCEEDED))
+          .forEach(a -> results.put(a, done.get(a).result()));
+      return results;
+    }
+
+    Map<String, String> failures() {
+      Map<String, String> failures = new LinkedHashMap<>();
+      assignments.stream()
+          .filter(a -> !done.containsKey(a) || !done.get(a).state().equals(SUCCEEDED))
+          .forEach(
+              a ->
+                  failures.put(
+                      a.label(),
+                      Optional.ofNullable(done.get(a)).map(Status::error).orElse("no answer")));
+      return failures;
+    }
+
+    RuntimeException failure() {
+      return cancelled.isPresent()
+          ? cancelled.get()
+          : new SolrException(ErrorCode.SERVER_ERROR, "Step " + label + " failed on " + failures());
+    }
+  }
 
   record Assignment(String shard, CoreRef core, PhaseSpec spec) {
 
@@ -667,8 +814,25 @@ final class Orchestrator implements Runnable {
       return shard + "/" + core.core();
     }
 
-    Assignment next(PhaseSpec.Phase phase, String index, long expected, long clockFloor) {
-      return new Assignment(shard, core, spec.with(phase).withIndex(index, expected, clockFloor));
+    Assignment next(PhaseSpec.Phase phase) {
+      return new Assignment(shard, core, spec.with(phase));
+    }
+
+    Assignment installing(Map<String, Object> built) {
+      return new Assignment(
+          shard,
+          core,
+          spec.with(PhaseSpec.Phase.MIRROR_INSTALL)
+              .withMirror(
+                  spec.mirrorStep()
+                      .withBuild(
+                          (String) built.get("previous"),
+                          (String) built.get("built"),
+                          ((Number) built.get(Wire.COUNT)).longValue())));
+    }
+
+    Map<String, Object> toMap() {
+      return Map.of("shard", shard, "core", core.toMap(), "step", spec.mirrorStep().toMap());
     }
   }
 }

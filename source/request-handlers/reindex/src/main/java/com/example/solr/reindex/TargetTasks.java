@@ -44,7 +44,7 @@ final class TargetTasks implements Closeable {
       throw new SolrException(
           ErrorCode.CONFLICT, "Another mirror step is still running on " + coreName);
     }
-    Task task = new Task(spec, wanted);
+    Task task = new Task(coreName, spec, wanted);
     if (tasks.putIfAbsent(key, task) != null) {
       mirroring.remove(coreName, key);
       throw new SolrException(ErrorCode.CONFLICT, "Step " + step + " already started");
@@ -81,6 +81,11 @@ final class TargetTasks implements Closeable {
       status.put(Wire.RESULT, result.join());
     }
     return status;
+  }
+
+  boolean busy(String coreName) {
+    return tasks.values().stream()
+        .anyMatch(task -> task.coreName.equals(coreName) && task.finished.get() == null);
   }
 
   void abort(String job) {
@@ -132,6 +137,7 @@ final class TargetTasks implements Closeable {
   }
 
   private static final class Task {
+    private final String coreName;
     private final PhaseSpec spec;
     private final BooleanSupplier wanted;
     private final Progress progress = new Progress();
@@ -139,7 +145,8 @@ final class TargetTasks implements Closeable {
     private final AtomicReference<Instant> finished = new AtomicReference<>();
     private volatile CompletableFuture<Map<String, Object>> result;
 
-    Task(PhaseSpec spec, BooleanSupplier wanted) {
+    Task(String coreName, PhaseSpec spec, BooleanSupplier wanted) {
+      this.coreName = coreName;
       this.spec = spec;
       this.wanted = wanted;
     }

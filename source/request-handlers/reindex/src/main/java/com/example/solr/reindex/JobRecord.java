@@ -2,12 +2,14 @@ package com.example.solr.reindex;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 final class JobRecord {
 
   static final String READ_ONLY_HELD = "readOnlyHeld";
+  static final String INSTALLS = "mirrorInstalls";
 
   enum State {
     RUNNING,
@@ -27,6 +29,7 @@ final class JobRecord {
   private volatile Map<String, Object> result = Map.of();
   private volatile String error;
   private volatile boolean readOnlyHeld;
+  private volatile List<Map<String, Object>> installs = List.of();
 
   JobRecord(String id, String collection, String node, ReindexRequest request) {
     this.id = id;
@@ -56,6 +59,15 @@ final class JobRecord {
     this.readOnlyHeld = held;
   }
 
+  void installs(List<Map<String, Object>> pending) {
+    this.installs = List.copyOf(pending);
+  }
+
+  @SuppressWarnings("unchecked")
+  static List<Map<String, Object>> installs(Map<String, Object> saved) {
+    return (List<Map<String, Object>>) saved.getOrDefault(INSTALLS, List.of());
+  }
+
   void shard(String shard, Map<String, Object> progress) {
     shards.put(shard, progress);
   }
@@ -79,6 +91,7 @@ final class JobRecord {
     map.put("shards", new LinkedHashMap<>(shards));
     map.put(Wire.RESULT, result);
     map.put(READ_ONLY_HELD, readOnlyHeld);
+    map.put(INSTALLS, installs);
     if (error != null) {
       map.put(Wire.ERROR, error);
     }

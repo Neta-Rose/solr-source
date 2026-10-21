@@ -1,16 +1,20 @@
 package com.example.solr.reindex;
 
+import static java.util.stream.Collectors.toSet;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.SolrInputDocument;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -28,6 +32,12 @@ class ReprocessIT {
     b = Cluster.start(3);
     a.create(SOURCE, 3, 2);
     a.index(SOURCE, Corpus.documents(0, SOURCE_DOCS));
+  }
+
+  @AfterEach
+  void leavesNothingBehind() throws Exception {
+    a.assertNoLeftovers();
+    b.assertNoLeftovers();
   }
 
   @AfterAll
@@ -194,6 +204,61 @@ class ReprocessIT {
   }
 
   @Test
+  void targetChangesMadeDuringTheJobAlwaysWin() throws Exception {
+    String target = "livewins";
+    b.create(target, 2, 1);
+    b.index(target, staleCopies(0, 1500));
+    b.reindex(
+        target,
+        start(
+            remote(
+                "batchSize",
+                "20",
+                "threads",
+                "1",
+                "slices",
+                "1",
+                "clean",
+                "true",
+                "settleSeconds",
+                "10")));
+    awaitPhase(target, Set.of("copy", "settle"));
+
+    Set<Integer> updated =
+        IntStream.range(0, SOURCE_DOCS).filter(n -> n % 10 == 0).boxed().collect(toSet());
+    Set<Integer> deleted =
+        IntStream.range(0, SOURCE_DOCS).filter(n -> n % 10 == 1).boxed().collect(toSet());
+    Set<Integer> deletedByQuery = IntStream.range(2000, 2100).boxed().collect(toSet());
+    b.index(target, updated.stream().map(n -> retitled(n, "live update")).toList());
+    b.client().deleteById(target, deleted.stream().map(Corpus::id).toList());
+    b.client().deleteByQuery(target, "num:[2000 TO 2099]");
+    b.index(target, orphans(20));
+    assertThat(b.status(target).get("state")).as("job still running").isEqualTo("RUNNING");
+
+    Map<String, Object> status = b.await(target, Duration.ofMinutes(3));
+    b.commit(target);
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    Set<String> expected =
+        IntStream.range(0, SOURCE_DOCS)
+            .filter(n -> !deleted.contains(n) && !deletedByQuery.contains(n))
+            .mapToObj(Corpus::id)
+            .collect(toSet());
+    Map<String, SolrDocument> copied = b.documents(target, "-category:orphan");
+    Map<String, SolrDocument> original = a.documents(SOURCE, "*:*");
+    assertThat(copied.keySet()).isEqualTo(expected);
+    copied.forEach(
+        (id, doc) -> {
+          int n = Integer.parseInt(id.substring(id.indexOf('-') + 1));
+          assertThat(doc.getFieldValue("title"))
+              .as("title of %s", id)
+              .isEqualTo(
+                  updated.contains(n) ? "live update" : original.get(id).getFieldValue("title"));
+        });
+    assertThat(b.count(target, "category:orphan")).isEqualTo(20);
+  }
+
+  @Test
   void rejectsASecondJobOnTheSameCollection() throws Exception {
     String target = "exclusive";
     b.create(target, 1, 1);
@@ -310,6 +375,20 @@ class ReprocessIT {
     return Stream.concat(
             Stream.of("source.zkHost", a.zkHost(), "source.collection", SOURCE), Stream.of(extra))
         .toArray(String[]::new);
+  }
+
+  private static void awaitPhase(String target, Set<String> phases) throws Exception {
+    Instant deadline = Instant.now().plus(Duration.ofMinutes(1));
+    while (!phases.contains(String.valueOf(b.status(target).get("phase")))) {
+      assertThat(Instant.now()).as("waiting for %s", phases).isBefore(deadline);
+      Thread.sleep(20);
+    }
+  }
+
+  private static SolrInputDocument retitled(int n, String title) {
+    SolrInputDocument doc = Corpus.document(n);
+    doc.setField("title", title);
+    return doc;
   }
 
   private static String[] start(String... pairs) {

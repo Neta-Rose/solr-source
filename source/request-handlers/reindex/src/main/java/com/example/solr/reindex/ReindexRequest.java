@@ -53,8 +53,8 @@ record ReindexRequest(
   private static final int MAX_THREADS = 256;
   private static final int MAX_BATCH = 10_000;
   private static final Duration MAX_SETTLE = Duration.ofMinutes(10);
-  private static final Duration MIN_LEASE = Duration.ofSeconds(30);
-  private static final Duration MAX_LEASE = Duration.ofHours(6);
+  static final Duration MIN_LEASE = Duration.ofSeconds(30);
+  static final Duration MAX_LEASE = Duration.ofHours(6);
 
   ReindexRequest {
     Objects.requireNonNull(mode);

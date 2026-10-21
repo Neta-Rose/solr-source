@@ -55,6 +55,9 @@ enum Command {
             () ->
                 new SolrException(
                     ErrorCode.BAD_REQUEST,
-                    "Unknown command '" + value + "', expected start, status or abort"));
+                    "Unknown command '"
+                        + value
+                        + "', expected one of "
+                        + Arrays.stream(values()).map(Command::wireName).toList()));
   }
 }

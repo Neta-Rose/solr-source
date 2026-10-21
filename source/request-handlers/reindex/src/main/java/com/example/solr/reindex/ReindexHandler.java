@@ -100,7 +100,11 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
               .status(
                   params.required().get(Wire.JOB), core.getName(), params.required().get(Wire.STEP))
               .forEach(rsp::add);
-      case TARGET_ABORT -> services.tasks().abort(params.required().get(Wire.JOB));
+      case TARGET_ABORT -> {
+        String job = params.required().get(Wire.JOB);
+        services.tasks().abort(job);
+        CopyLedger.discard(core, job);
+      }
       default -> sourceEndpoint.handle(command, core, params, rsp);
     }
   }
@@ -122,7 +126,7 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
     Optional<Map<String, Object>> previous = store.load(collection);
     store.claim(collection, record.id(), record.toMap());
     try {
-      orchestrator.recoverAbandoned(previous);
+      orchestrator.recoverFrom(previous);
       services.launch(record.id(), orchestrator);
     } catch (RuntimeException e) {
       store.release(collection, record.id());
@@ -197,11 +201,38 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
 
   @Override
   public PermissionNameProvider.Name getPermissionName(AuthorizationContext request) {
-    String command = request.getParams().get(Wire.COMMAND, Command.STATUS.wireName());
-    return switch (Command.parse(command)) {
-      case STATUS, TARGET_DESCRIBE, TARGET_STATUS -> PermissionNameProvider.Name.READ_PERM;
-      case START, ABORT, TARGET_RUN, TARGET_ABORT -> PermissionNameProvider.Name.UPDATE_PERM;
-      default -> PermissionNameProvider.Name.READ_PERM;
+    SolrParams params = request.getParams();
+    return switch (Command.parse(params.get(Wire.COMMAND, Command.STATUS.wireName()))) {
+      case START -> startPermission(params, request);
+      case ABORT, TARGET_RUN, TARGET_ABORT, SOURCE_PIN, SOURCE_RENEW, SOURCE_RELEASE ->
+          PermissionNameProvider.Name.UPDATE_PERM;
+      case SOURCE_MANIFEST, SOURCE_FILE -> PermissionNameProvider.Name.COLL_EDIT_PERM;
+      case STATUS,
+          TARGET_DESCRIBE,
+          TARGET_STATUS,
+          SOURCE_DESCRIBE,
+          SOURCE_SCOPE,
+          SOURCE_DOCS,
+          SOURCE_IDS,
+          SOURCE_FETCH,
+          SOURCE_EXISTS ->
+          PermissionNameProvider.Name.READ_PERM;
     };
+  }
+
+  private static PermissionNameProvider.Name startPermission(
+      SolrParams params, AuthorizationContext request) {
+    boolean mirror = Mode.MIRROR.wireName().equalsIgnoreCase(params.get(ReindexRequest.MODE));
+    boolean local =
+        params.get(ReindexRequest.SOURCE) == null
+            && params.get(ReindexRequest.SOURCE_ZK_HOST) == null;
+    String sourceCollection = params.get(ReindexRequest.SOURCE_COLLECTION);
+    boolean otherCollection =
+        sourceCollection != null
+            && request.getCollectionRequests().stream()
+                .noneMatch(target -> sourceCollection.equals(target.collectionName));
+    return mirror || (local && otherCollection)
+        ? PermissionNameProvider.Name.COLL_EDIT_PERM
+        : PermissionNameProvider.Name.UPDATE_PERM;
   }
 }

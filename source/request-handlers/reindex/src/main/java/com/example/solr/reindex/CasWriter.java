@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongPredicate;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import org.apache.lucene.util.BytesRef;
 import org.apache.solr.cloud.CloudDescriptor;
@@ -65,13 +66,19 @@ final class CasWriter {
         (request, processor) -> {
           Outcome outcome = Outcome.NONE;
           for (StoredDocuments.Versioned entry : documents) {
-            outcome = outcome.plus(add(request, processor, entry.document(), entry.version()));
+            outcome =
+                outcome.plus(
+                    Outcome.of(add(request, processor, entry.document(), entry.version())));
           }
           return outcome;
         });
   }
 
-  Outcome upsertSince(List<SolrInputDocument> documents, long mark, Predicate<String> existedAtMark)
+  Outcome upsertSince(
+      List<SolrInputDocument> documents,
+      long mark,
+      Predicate<String> existedAtMark,
+      ObjLongConsumer<String> witness)
       throws IOException {
     String key = core.getLatestSchema().getUniqueKeyField().getName();
     return withProcessor(
@@ -81,12 +88,12 @@ final class CasWriter {
             String id = document.getFieldValue(key).toString();
             Long current = updateLog.lookupVersion(indexed(id));
             boolean absent = current == null || current < 0;
-            if ((current != null && Math.abs(current) > mark)
-                || (absent && existedAtMark.test(id))) {
-              outcome = outcome.plus(Outcome.SKIPPED);
-            } else {
-              outcome = outcome.plus(add(request, processor, document, absent ? -1L : current));
-            }
+            long assigned =
+                (current != null && Math.abs(current) > mark) || (absent && existedAtMark.test(id))
+                    ? CopyLedger.SEEN
+                    : add(request, processor, document, absent ? -1L : current);
+            witness.accept(id, assigned);
+            outcome = outcome.plus(Outcome.of(assigned));
           }
           return outcome;
         });
@@ -119,7 +126,7 @@ final class CasWriter {
         });
   }
 
-  private Outcome add(
+  private long add(
       SolrQueryRequest request,
       UpdateRequestProcessor processor,
       SolrInputDocument document,
@@ -130,7 +137,7 @@ final class CasWriter {
     AddUpdateCommand command = new AddUpdateCommand(request);
     command.solrDoc = document;
     processor.processAdd(command);
-    return command.getVersion() == 0 ? Outcome.SKIPPED : Outcome.WRITTEN;
+    return command.getVersion();
   }
 
   private void prepare(SolrInputDocument document) {
@@ -197,6 +204,10 @@ final class CasWriter {
     static final Outcome NONE = new Outcome(0, 0);
     static final Outcome WRITTEN = new Outcome(1, 0);
     static final Outcome SKIPPED = new Outcome(0, 1);
+
+    static Outcome of(long assignedVersion) {
+      return assignedVersion == CopyLedger.SEEN ? SKIPPED : WRITTEN;
+    }
 
     Outcome plus(Outcome other) {
       return new Outcome(applied + other.applied, skipped + other.skipped);

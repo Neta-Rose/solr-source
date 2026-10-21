@@ -36,10 +36,15 @@ final class JobStore {
             throw new SolrException(
                 ErrorCode.CONFLICT, "A reindex job is already running on " + collection);
           }
-          if (zk.exists(abort(collection))) {
-            zk.delete(abort(collection), -1);
+          try {
+            if (zk.exists(abort(collection))) {
+              zk.delete(abort(collection), -1);
+            }
+            zk.setData(base(collection), Utils.toJSON(record), -1);
+          } catch (KeeperException | RuntimeException e) {
+            zk.delete(owner(collection), -1);
+            throw e;
           }
-          zk.setData(base(collection), Utils.toJSON(record), -1);
           return null;
         });
   }
