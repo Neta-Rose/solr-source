@@ -100,4 +100,21 @@ class Conf1Test {
         .isEqualTo(List.of("i love to <em>dig</em> iron"));
     assertThat(Responses.section(response, "namedHighlighting", "3").get("dig")).isNull();
   }
+
+  @Test
+  void namesModeListsTheMatchingNames() {
+    NamedList<Object> response =
+        solr.query(
+            params(
+                "q", "{!bool should=$man should=$dig}",
+                "man", "{!named name=man}body:man",
+                "dig", "{!named name=dig}body:dig",
+                "hl", "true",
+                "hl.named", "true",
+                "hl.named.mode", "names",
+                "sort", "id asc"));
+
+    assertThat(response.get("namedHighlighting").toString())
+        .isEqualTo("{1=[man], 2=[dig], 3=[man]}");
+  }
 }

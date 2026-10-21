@@ -157,8 +157,15 @@ parser, default `lucene`). Unless the request has `hl=true&hl.named=true`, `{!na
 inner query itself, so naming clauses costs nothing elsewhere and every other highlighter sees
 exactly the query it would without names.
 
-**Request params:** `hl.named` (default `false`), plus every `hl.*` param of the unified highlighter,
-which applies to the named snippets as it does to the regular ones.
+**Request params:**
+
+| Param | Default | Meaning |
+|---|---|---|
+| `hl.named` | `false` | Turns named highlighting on (with `hl=true`). |
+| `hl.named.mode` | `snippets` | `snippets`: each name's snippets, next to the stock `highlighting`. `names`: only which names match each document; no text is read and `highlighting` is not computed. |
+
+In `snippets` mode every `hl.*` param of the unified highlighter applies to the named snippets as it
+does to the regular ones.
 
 **Response:** `highlighting` is exactly what the stock component returns. `namedHighlighting` holds,
 per document, per name, per field, that name's snippets:
@@ -177,8 +184,21 @@ per document, per name, per field, that name's snippets:
   parent. `MUST_NOT` clauses never highlight.
 - Names follow `hl.requireFieldMatch`: when it is `false` (the default) a name's terms highlight in
   every `hl.fl` field, as the regular snippets do.
-- `hl.named=true` needs `hl.method=unified` with weight matches (`hl.weightMatches`,
+- `snippets` mode needs `hl.method=unified` with weight matches (`hl.weightMatches`,
   `hl.usePhraseHighlighter`, `hl.highlightMultiTerm`, all on by default); otherwise it is a 400.
+
+**`names` mode** answers only "which named clauses match this document", the way Elasticsearch's
+`matched_queries` does, at about the cost of the search alone:
+
+```json
+"namedHighlighting": {"1": ["brand", "color"], "2": ["color"], "3": ["brand"]}
+```
+
+- A name is reported when one of its clauses, evaluated on its own, matches the document. That
+  includes names in `fq` and `hl.q`, and clauses without positions: ranges, string fields,
+  functions, `*:*`.
+- Names are sorted. A document that matches no name is absent.
+- The searched query is exactly the unnamed one, and it works with any `hl.method`.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 

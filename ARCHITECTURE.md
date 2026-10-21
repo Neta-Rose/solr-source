@@ -136,7 +136,9 @@ highlights to query terms at most. Lucene has the parts: `NamedMatches.wrapQuery
 ### Flow
 
 ```
-{!named}             NamedMatches.wrapQuery(name, inner), only under hl=true&hl.named=true
+{!named}             without hl=true&hl.named=true: the inner query itself
+                     snippets mode: NamedMatches.wrapQuery(name, inner)
+                     names mode:    the inner query, recorded in the request's NamedClauses
 NamedHighlightComponent.getHighlighter   hl.method=unified -> NamedUnifiedSolrHighlighter
 NamedUnifiedSolrHighlighter              hl.named=false: UnifiedSolrHighlighter, untouched
   highlightFieldsAsObjects(MatchesRecordingQuery(query))
@@ -147,6 +149,12 @@ NamedUnifiedSolrHighlighter              hl.named=false: UnifiedSolrHighlighter,
   encode                   per document: fields, plus a namedHighlighting entry
 NamedHighlightComponent  process (non-shard) / finishStage(GET_FIELDS): lift namedHighlighting
                          out of every document into its own section
+
+names mode           NamedHighlightComponent.process skips the highlighter entirely
+  MatchedNames         per clause: one COMPLETE_NO_SCORES weight; per segment holding returned
+                       docs: one scorer, advanced through them in doc id order (two-phase aware)
+  shard                the doc -> names list goes out as `highlighting`, merged by the stock code
+  client-facing node   renamed to namedHighlighting
 ```
 
 ### Invariants
@@ -165,7 +173,10 @@ NamedHighlightComponent  process (non-shard) / finishStage(GET_FIELDS): lift nam
 - **One stock pass, then one passage pass per name.** Stored values, analysis (`MemoryIndex`) and
   `Weight.matches` happen once per document and field. A name costs a walk of its own match
   positions plus passage building over content that is already loaded.
-- **Fail loudly.** Named highlighting needs `WEIGHT_MATCHES`. If Solr's flags turn it off for a
+- **Names mode never touches the searched query.** Names are kept beside it in `NamedClauses`, so
+  the search runs exactly the unnamed query. Its semantics are Elasticsearch's: each clause on its
+  own, names in `fq` and `hl.q` included.
+- **Fail loudly.** Snippets mode needs `WEIGHT_MATCHES`. If Solr's flags turn it off for a
   field, or the method isn't unified, the request is a 400. It never answers with a silently
   empty `namedHighlighting`.
 
@@ -176,6 +187,7 @@ NamedHighlightComponent  process (non-shard) / finishStage(GET_FIELDS): lift nam
 | `MatchesRecordingQuery` + `LastMatches` | `FieldOffsetStrategy.createOffsetsEnumsWeightMatcher` builds the root `Matches`, flattens it into an `OffsetsEnum` and drops it. Wrapping the highlight query records the root at the moment Lucene computes it, for every offset source (postings, term vectors, analysis), without copying Lucene's per-strategy reader setup. The wrapper exists only inside one highlighter instance, which is single-threaded, with the query cache off. |
 | `NamedFieldHighlighter` | `FieldHighlighter.highlightOffsetsEnums` is the passage algorithm; per name it gets an `OffsetsEnum` over the name's subtree, built as Lucene builds the root's, and the field's own scorer, formatter and break iterator. |
 | `CompactPassageScorer` | Lucene's `PassageScorer.score` allocates a `BytesRefHash`, a 32 KB block, for every candidate passage. That was 65% of the bytes of a named request. This scorer finds distinct terms with a reusable open-addressing table and sums them in the same first-occurrence order, so its floats are bit-identical (`CompactPassageScorerTest`, 1000 random passages). It is used only for an exact `PassageScorer`, since a subclass might override `score`. |
+| `MatchedNames` | The first version of names mode read names off `Weight.matches` per returned document. That opens a postings enum with offsets for every term and every document: +925 KB and +0.9 ms per request. One scorer per clause and segment, advanced in doc id order, needs only doc ids and costs names times segments, whatever the number of hits. |
 | `MemoizingBreakIterator` | Sentence break iteration was 77% of the CPU of the per-name passes: every name re-runs `preceding`/`following` around the same sentences, and a rule-based iterator rescans text on each call. It is injected under `LengthGoalBreakIterator` through `parseBreakIterator`. It remembers consecutive boundary pairs, so later lookups are a binary search. |
 
 ### Traps
@@ -205,16 +217,17 @@ One core, 3,000 documents, `rows=20`, `hl.fl=title,content` (postings and analys
 
 | Request | Time | Heap allocated |
 |---|---|---|
-| search only, `hl=false` | 1.0 ms | 336 KB |
+| search only, `hl=false` | 0.9–1.0 ms | 330 KB |
 | same, with `hl.named=true` | 1.0 ms | 336 KB |
 | stock unified highlighting | 4.7 ms | 5.7 MB |
-| `hl.named=true` | 6.0 ms | 5.8 MB |
+| `hl.named=true` (snippets) | 6.0 ms | 5.8 MB |
+| `hl.named=true&hl.named.mode=names` | 1.1 ms | 450 KB |
 | without this module: one extra `hl.q` request per name | 18.2 ms | 19.8 MB |
 
 ### Known limitations
 
-- Named highlighting is only for the unified highlighter in weight-matches mode. That is where
-  Lucene keeps a `Matches` tree.
+- Named snippets are only for the unified highlighter in weight-matches mode. That is where
+  Lucene keeps a `Matches` tree. Names mode works with any highlighter.
 - A clause whose query does not implement `Weight.matches` has no positions to highlight, named or
   not. Function queries and joins are examples.
 - `freq` is 1 for every match in weight-matches mode, as in Lucene, so passages score by distinct

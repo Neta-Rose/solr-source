@@ -48,7 +48,7 @@ class DistributedIT {
     SINGLE.index(docs);
   }
 
-  private static NamedList<Object> query(SolrFixture solr, boolean singlePass) {
+  private static NamedList<Object> query(SolrFixture solr, boolean singlePass, String mode) {
     ModifiableSolrParams params =
         params(
             "q",
@@ -68,15 +68,17 @@ class DistributedIT {
             "distrib.singlePass",
             String.valueOf(singlePass),
             NamedHighlightParams.NAMED,
-            "true");
+            "true",
+            NamedHighlightParams.MODE,
+            mode);
     return solr.query(params);
   }
 
   @ParameterizedTest(name = "singlePass={0}")
   @ValueSource(booleans = {false, true})
   void sectionsMatchTheSingleCore(boolean singlePass) {
-    NamedList<Object> cloud = query(CLOUD, singlePass);
-    NamedList<Object> single = query(SINGLE, singlePass);
+    NamedList<Object> cloud = query(CLOUD, singlePass, "snippets");
+    NamedList<Object> single = query(SINGLE, singlePass, "snippets");
 
     NamedList<?> named = (NamedList<?>) cloud.get(NamedHighlightParams.SECTION);
     assertThat(named.size()).isEqualTo(40);
@@ -86,5 +88,20 @@ class DistributedIT {
     assertThat(cloud.get("highlighting").toString())
         .isEqualTo(single.get("highlighting").toString())
         .doesNotContain(NamedHighlightParams.SECTION);
+  }
+
+  @ParameterizedTest(name = "singlePass={0}")
+  @ValueSource(booleans = {false, true})
+  void namesMatchTheSingleCore(boolean singlePass) {
+    NamedList<Object> cloud = query(CLOUD, singlePass, "names");
+    NamedList<Object> single = query(SINGLE, singlePass, "names");
+
+    NamedList<?> named = (NamedList<?>) cloud.get(NamedHighlightParams.SECTION);
+    assertThat(named.size()).isEqualTo(40);
+    assertThat(named.toString())
+        .isEqualTo(single.get(NamedHighlightParams.SECTION).toString())
+        .contains("[brand, color]");
+    assertThat(cloud.get("highlighting")).isNull();
+    assertThat(single.get("highlighting")).isNull();
   }
 }

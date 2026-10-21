@@ -3,10 +3,11 @@ package com.example.solr.namedhighlighting;
 import org.apache.solr.common.params.HighlightParams;
 import org.apache.solr.common.params.SolrParams;
 
-/** The {@code hl.named} request parameter and the response section it fills. */
+/** The {@code hl.named} request parameters and the response section they fill. */
 public final class NamedHighlightParams {
 
   public static final String NAMED = "hl.named";
+  public static final String MODE = "hl.named.mode";
   public static final String SECTION = "namedHighlighting";
 
   private NamedHighlightParams() {}

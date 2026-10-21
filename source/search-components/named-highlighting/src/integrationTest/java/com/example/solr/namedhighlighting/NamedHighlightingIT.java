@@ -192,6 +192,107 @@ class NamedHighlightingIT {
   }
 
   @Nested
+  class Names {
+
+    private static ModifiableSolrParams names(String... extra) {
+      ModifiableSolrParams params =
+          params(
+              "hl",
+              "true",
+              NamedHighlightParams.NAMED,
+              "true",
+              NamedHighlightParams.MODE,
+              "names",
+              "sort",
+              "id asc");
+      params.add(params(extra));
+      return params;
+    }
+
+    @Test
+    void eachDocumentListsTheNamesThatMatchIt() {
+      NamedList<Object> response =
+          SOLR.query(
+              brandAndColor(
+                  NamedHighlightParams.MODE, "names", NamedHighlightParams.NAMED, "true"));
+
+      assertThat(named(response))
+          .containsExactly(
+              Map.entry("1", List.of("brand", "color")),
+              Map.entry("2", List.of("color")),
+              Map.entry("3", List.of("brand")));
+      assertThat(response.get("highlighting")).isNull();
+    }
+
+    @Test
+    void clausesWithoutPositionsReportTheirNames() {
+      NamedList<Object> response =
+          SOLR.query(
+              names(
+                  "q", "{!bool must=$all should=$category should=$range}",
+                  "all", "{!named name=all}*:*",
+                  "category", "{!named name=category}category:shoes",
+                  "range", "{!named name=range}id:[1 TO 2]"));
+
+      assertThat(named(response))
+          .containsExactly(
+              Map.entry("1", List.of("all", "category", "range")),
+              Map.entry("2", List.of("all", "category", "range")),
+              Map.entry("3", List.of("all")));
+    }
+
+    @Test
+    void sharedNestedAndExcludedNames() {
+      NamedList<Object> response =
+          SOLR.query(
+              names(
+                  "q", "{!bool should=$outer must_not=$excluded}",
+                  "outer", "{!named name=outer v=$inner}",
+                  "inner", "{!bool should=$a should=$b}",
+                  "a", "{!named name=shared}title:nike",
+                  "b", "{!named name=shared}content:red",
+                  "excluded", "{!named name=excluded}title:windrunner"));
+
+      assertThat(named(response))
+          .containsExactly(
+              Map.entry("1", List.of("outer", "shared")),
+              Map.entry("2", List.of("outer", "shared")));
+    }
+
+    @Test
+    void documentsMatchingNoNameAreAbsent() {
+      NamedList<Object> response =
+          SOLR.query(
+              names(
+                  "q", "{!bool should=$brand should=$any}",
+                  "brand", "{!named name=brand}title:nike",
+                  "any", "category:shoes"));
+
+      assertThat(named(response)).containsOnlyKeys("1", "3");
+    }
+
+    @Test
+    void theHighlightQueryNamesTheMatches() {
+      NamedList<Object> response =
+          SOLR.query(names("q", "category:shoes", "hl.q", "{!named name=brand}title:nike"));
+
+      assertThat(named(response)).containsExactly(Map.entry("1", List.of("brand")));
+    }
+
+    @Test
+    void needsNoUnifiedHighlighterSettings() {
+      NamedList<Object> response =
+          SOLR.query(
+              names(
+                  "q", "{!named name=brand}title:nike",
+                  "hl.method", "original",
+                  "hl.weightMatches", "false"));
+
+      assertThat(named(response)).containsOnlyKeys("1", "3");
+    }
+  }
+
+  @Nested
   class Search {
 
     @ParameterizedTest(name = "hl={0} hl.named={1}")
@@ -282,6 +383,12 @@ class NamedHighlightingIT {
     @ValueSource(strings = {"{!named}title:nike", "{!named name=' '}title:nike", "{!named name=x}"})
     void malformedNamedQuery(String query) {
       assertBadRequest(params("q", query));
+    }
+
+    @Test
+    void unknownMode() {
+      assertBadRequest(
+          brandAndColor(NamedHighlightParams.NAMED, "true", NamedHighlightParams.MODE, "terms"));
     }
 
     @Test

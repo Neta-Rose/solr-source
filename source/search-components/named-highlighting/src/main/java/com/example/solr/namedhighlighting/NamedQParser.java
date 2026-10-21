@@ -8,11 +8,11 @@ import org.apache.solr.search.QParser;
 import org.apache.solr.search.SyntaxError;
 
 /**
- * Names the inner query with {@link NamedMatches#wrapQuery} when the request asks for named
- * highlights, and otherwise returns the inner query itself. The wrapper only adds a name to the
- * clause's {@code Matches}: scorers, counts and caching stay the inner weight's own. Returning the
- * bare query otherwise keeps every other consumer, including term-extracting highlighters that
- * cannot see through the wrapper, exactly as without {@code {!named}}.
+ * Returns the inner query itself, so that searching, caching and every other consumer see exactly
+ * the unnamed query. Only for named highlighting is the name kept: in {@link
+ * NamedHighlightMode#SNIPPETS} mode by {@link NamedMatches#wrapQuery}, which only adds the name to
+ * the clause's {@code Matches}, and in {@link NamedHighlightMode#NAMES} mode in the request's
+ * {@link NamedClauses}.
  */
 final class NamedQParser extends QParser {
 
@@ -34,8 +34,15 @@ final class NamedQParser extends QParser {
       throw new SyntaxError("{!named name=" + name + "} has no query (use v=... or trailing text)");
     }
     Query inner = subQuery(qstr, local.get(DEF_TYPE, "lucene")).getQuery();
-    return inner == null || !NamedHighlightParams.requested(req.getParams())
-        ? inner
-        : NamedMatches.wrapQuery(name, inner);
+    if (inner == null || !NamedHighlightParams.requested(req.getParams())) {
+      return inner;
+    }
+    return switch (NamedHighlightMode.of(req.getParams())) {
+      case SNIPPETS -> NamedMatches.wrapQuery(name, inner);
+      case NAMES -> {
+        NamedClauses.of(req).add(name, inner);
+        yield inner;
+      }
+    };
   }
 }

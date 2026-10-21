@@ -4,11 +4,13 @@ import java.io.IOException;
 import java.text.BreakIterator;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.stream.IntStream;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.uhighlight.FieldHighlighter;
 import org.apache.lucene.search.uhighlight.FieldOffsetStrategy;
@@ -23,13 +25,15 @@ import org.apache.solr.common.util.SimpleOrderedMap;
 import org.apache.solr.highlight.UnifiedSolrHighlighter;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.search.DocList;
+import org.apache.solr.search.SolrIndexSearcher;
 
 /**
  * {@link UnifiedSolrHighlighter} that, with {@code hl.named=true}, also highlights each {@code
- * {!named}} query on its own. Every document's summary then carries a {@value
- * NamedHighlightParams#SECTION} entry of {@code name -> field -> snippets}, which {@link
- * NamedHighlightComponent} lifts into a response section of its own. With {@code hl.named=false}
- * this is {@link UnifiedSolrHighlighter}, unchanged.
+ * {!named}} query on its own, or in {@link NamedHighlightMode#NAMES} mode only reports which names
+ * match. Every document's summary then carries a {@value NamedHighlightParams#SECTION} entry of
+ * {@code name -> field -> snippets}, which {@link NamedHighlightComponent} lifts into a response
+ * section of its own. With {@code hl.named=false} this is {@link UnifiedSolrHighlighter},
+ * unchanged.
  */
 public final class NamedUnifiedSolrHighlighter extends UnifiedSolrHighlighter {
 
@@ -52,6 +56,24 @@ public final class NamedUnifiedSolrHighlighter extends UnifiedSolrHighlighter {
             .toArray();
     return encode(
         keys, fields, new NamedHighlighter(req).highlight(fields, query, docIds, maxPassages));
+  }
+
+  /**
+   * For {@link NamedHighlightMode#NAMES}: by unique key, the names of {@code clauses} that match
+   * each document. A document matching no name is absent, and its unique key is never loaded.
+   */
+  public NamedList<Object> matchedNames(DocList docs, NamedClauses clauses, SolrQueryRequest req)
+      throws IOException {
+    SolrIndexSearcher searcher = req.getSearcher();
+    int[] docIds = toDocIDs(docs);
+    List<List<String>> names = MatchedNames.of(searcher, clauses.byName(), docIds);
+    int[] named = IntStream.range(0, docIds.length).filter(i -> !names.get(i).isEmpty()).toArray();
+    String[] keys = getUniqueKeys(searcher, Arrays.stream(named).map(i -> docIds[i]).toArray());
+    NamedList<Object> byDocument = new SimpleOrderedMap<>();
+    for (int i = 0; i < named.length; i++) {
+      byDocument.add(keys[i], names.get(named[i]));
+    }
+    return byDocument;
   }
 
   private static NamedList<Object> encode(
