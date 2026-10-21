@@ -176,3 +176,35 @@ replay of a large DBQ-heavy buffer is the one serial tail.
 
 1. **How do writes reach B today?** The app sends to both clusters (dual-write), or A forwards
    to B (CrossDC/mirroring), or something else. This decides where the buffer feed comes from.
+
+---
+
+## 7. Cross-industry survey (Elasticsearch/OpenSearch, Cassandra/Scylla/HBase/Riak/FDB, CockroachDB/TiDB/Vitess/MongoDB/PG/MySQL, ClickHouse/Druid/Pinot/Vespa, Uber/Notion/Twitter/LinkedIn/Amazon/Shopify)
+
+All figures in this section are published by others. None were measured here.
+
+| Pattern | Who | Published effect |
+|---|---|---|
+| **Diff first, move only differences.** Bucket digests or Merkle trees, then drill down. | Scylla row-level repair, HBase HashTable/SyncTable, Riak TicTac AAE, FDB RangeDigest, Weaviate, Vitess VDiff, TiDB checksum | Scylla: 3.6% of the bytes moved at 99.9% sync; repair 6.8x faster |
+| **Build off the serving path, ship segments/SSTs.** | TiDB fast DDL / Lightning, CockroachDB AddSSTable, Uber offline OpenSearch, Notion, Twitter Earlybird, Pinot, MapReduceIndexerTool, Solr INSTALLSHARDDATA (9.3+) | TiDB 24-72x; Uber 1M docs in 2 min vs 30 min; Notion 2+ weeks to <2 days; Lightning ~10x |
+| **Read source files directly, not through the query API.** | OpenSearch Reindex-from-Snapshot, Cassandra Analytics, Bigtable Data Boost | RFS: 5 TiB / 3.9B docs in 35 min, ~1.9M docs/s, 200 workers, zero source load |
+| **File/segment streaming instead of documents.** | Cassandra zero-copy streaming, Scylla file-based streaming, ES CCR bootstrap, ClickHouse FETCH PARTITION | Cassandra 5x, Scylla 25x |
+| **Snapshot watermark + version-guarded catch-up (newer wins, idempotent).** | ES peer recovery (seq_no + retention leases), Notion (`version_type=external`), Vitess, gh-ost, MongoDB resharding | No write freeze |
+| **Deletes as retained tombstones, or detected by id-set diff.** | ES soft deletes, CRDB delete-preserving temp index, Notion "phantom detection" | Correct catch-up of deletes |
+| **Pipelined multi-in-flight transfer.** | ES CCR: 12 reads + 9 writes outstanding per shard | vs ES `_reindex`: 1 batch per slice, a known weakness |
+| **Auto-pick ops replay vs full file copy.** | ES `RecoverySourceHandler` | — |
+| **Time-local merge policy for window pruning.** | ES PR #92684 (LogByteSizeMergePolicy for time data), Druid intervals, Quickwit splits | — |
+| **Run ledger + validation gates + atomic swap + rollback.** | Pinot lineage, Druid versions, Vitess SwitchTraffic/ReverseTraffic | — |
+
+No upstream Solr SIP or JIRA proposes a parallel reindex. CrossDC (9.8+) has no bootstrap or resync. SIP-20 (shared storage) was abandoned.
+
+## 8. Revised design: one engine, three steps, auto-selected path
+
+1. **Diff (always first, cheap).**
+   - Per-segment cached digests of `(id, contentVersion)` per hash bucket, on A and on B, computed in parallel from docValues.
+   - `contentVersion` must be identical across clusters: a source timestamp or revision set by the indexing service, or a content hash from `SignatureUpdateProcessorFactory`. Solr's `_version_` and `IndexFingerprint` cannot be used across clusters.
+   - The output is exact lists of ids that are missing, stale or extra on B, optionally restricted to a time window. Segments outside the window are skipped via PointValues min/max.
+2. **Repair, with the path chosen from the diff size.**
+   - **Small diff:** targeted repair into the live B. Fetch those ids from A, run them through B's chain, and write version-guarded (`DocBasedVersionConstraints`, newer wins), many batches in flight per shard leader. Extras are deleted.
+   - **Large diff, chain change, or `full`:** build artifacts. Workers read A's pinned commit files directly (RFS-style) and build B's shard indexes, either with B's configset (`reprocess`) or as a segment copy (`mirror`). They run in parallel per shard x slice and are installed into a shadow collection. Catch-up from the snapshot watermark is version-guarded. Then alias swap, keeping the old collection for rollback.
+3. **Verify.** Re-run the diff. Zero differences up to the cutoff is the only success condition. This is recorded in a run ledger: config/jar hashes, watermarks, digests, state.
