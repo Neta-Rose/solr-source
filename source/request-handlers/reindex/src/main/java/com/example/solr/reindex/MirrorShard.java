@@ -70,6 +70,7 @@ final class MirrorShard {
   private static final int CHUNK = 1 << 20;
   private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
   private static final String STAGING = "reindex-staging-";
+  private static final int MAX_TRANSFERS = 32;
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -276,7 +277,9 @@ final class MirrorShard {
       SnapshotRef snapshot, SegmentManifest manifest, Path directory, AtomicBoolean failed)
       throws IOException {
     Files.createDirectories(directory);
-    Semaphore permits = new Semaphore(Math.max(2, Math.min(32, spec.request().threads())));
+    Semaphore permits =
+        new Semaphore(
+            Math.max(2, Math.min(MAX_TRANSFERS, spec.request().threadsOr(MAX_TRANSFERS / 4))));
     List<CompletableFuture<Void>> files = new ArrayList<>();
     for (Map.Entry<String, Long> file : manifest.files().entrySet()) {
       Path target = Names.resolveIndexFile(directory, file.getKey());

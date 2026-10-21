@@ -22,9 +22,12 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.lucene.index.Term;
+import org.apache.solr.cloud.CloudDescriptor;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.SolrInputDocument;
+import org.apache.solr.common.cloud.DocCollection;
+import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.ExecutorUtil;
@@ -124,10 +127,11 @@ final class ReprocessShard {
   }
 
   private Map<String, Object> copy(PageWriter pageWriter) {
+    int cores = Runtime.getRuntime().availableProcessors();
     int threads =
         Math.min(
-            spec.request().threads(),
-            WRITERS_PER_CORE * Runtime.getRuntime().availableProcessors());
+            spec.request().threadsOr(Math.max(1, cores / leadersOnThisNode())),
+            WRITERS_PER_CORE * cores);
     ExecutorService writers =
         ExecutorUtil.newMDCAwareFixedThreadPool(
             threads, new SolrNamedThreadFactory("reindex-write"));
@@ -148,6 +152,23 @@ final class ReprocessShard {
       ExecutorUtil.shutdownAndAwaitTermination(writers);
     }
     return progress.toMap();
+  }
+
+  private int leadersOnThisNode() {
+    CloudDescriptor cloud = core.getCoreDescriptor().getCloudDescriptor();
+    String node = core.getCoreContainer().getZkController().getNodeName();
+    DocCollection collection =
+        core.getCoreContainer()
+            .getZkController()
+            .getClusterState()
+            .getCollection(cloud.getCollectionName());
+    return (int)
+        Math.max(
+            1,
+            collection.getActiveSlices().stream()
+                .map(Slice::getLeader)
+                .filter(leader -> leader != null && node.equals(leader.getNodeName()))
+                .count());
   }
 
   private Map<String, Object> converge() throws IOException {

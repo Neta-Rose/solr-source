@@ -110,6 +110,22 @@ final class JobStore {
         });
   }
 
+  Map<String, Long> shardTerms(String collection, String shard) {
+    return zookeeper(
+        () -> {
+          String path = "/collections/" + collection + "/terms/" + shard;
+          if (!zk.exists(path)) {
+            return Map.of();
+          }
+          @SuppressWarnings("unchecked")
+          Map<String, Object> raw =
+              (Map<String, Object>) Utils.fromJSON(zk.getData(path, null, null));
+          Map<String, Long> terms = new LinkedHashMap<>();
+          raw.forEach((replica, term) -> terms.put(replica, ((Number) term).longValue()));
+          return terms;
+        });
+  }
+
   boolean ownedBy(String collection, String job) {
     return zookeeper(() -> owns(collection, job));
   }

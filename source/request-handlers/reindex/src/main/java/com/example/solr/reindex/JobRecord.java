@@ -1,5 +1,6 @@
 package com.example.solr.reindex;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,6 +27,8 @@ final class JobRecord {
   private final Map<String, Map<String, Object>> shards = new ConcurrentHashMap<>();
   private volatile State state = State.RUNNING;
   private volatile String phase = "planning";
+  private volatile Instant phaseStarted = started;
+  private final Map<String, Long> timings = new ConcurrentHashMap<>();
   private volatile Map<String, Object> result = Map.of();
   private volatile String error;
   private volatile boolean readOnlyHeld;
@@ -50,8 +53,11 @@ final class JobRecord {
     return request;
   }
 
-  void phase(String phase) {
-    this.phase = phase;
+  synchronized void phase(String next) {
+    Instant now = Instant.now();
+    timings.merge(phase, Duration.between(phaseStarted, now).toMillis(), Long::sum);
+    phase = next;
+    phaseStarted = now;
     shards.clear();
   }
 
@@ -72,7 +78,10 @@ final class JobRecord {
     shards.put(shard, progress);
   }
 
-  void finish(State state, Map<String, Object> result, String error) {
+  synchronized void finish(State state, Map<String, Object> result, String error) {
+    Instant now = Instant.now();
+    timings.merge(phase, Duration.between(phaseStarted, now).toMillis(), Long::sum);
+    phaseStarted = now;
     this.state = state;
     this.result = Map.copyOf(result);
     this.error = error;
@@ -85,6 +94,7 @@ final class JobRecord {
     map.put("node", node);
     map.put(Wire.STATE, state.name());
     map.put(Wire.PHASE, phase);
+    map.put("phaseMillis", new LinkedHashMap<>(timings));
     map.put("startedAt", started.toString());
     map.put("updatedAt", Instant.now().toString());
     map.put("request", request.toMap());

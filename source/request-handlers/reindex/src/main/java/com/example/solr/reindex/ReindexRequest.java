@@ -50,7 +50,10 @@ record ReindexRequest(
   static final String ALLOW_LOSSY = "allowLossy";
   static final String NOW = "now";
 
+  static final int AUTO = 0;
+
   private static final int MAX_THREADS = 256;
+  private static final int DEFAULT_SLICES = 4;
   private static final int MAX_BATCH = 10_000;
   private static final Duration MAX_SETTLE = Duration.ofMinutes(10);
   static final Duration MIN_LEASE = Duration.ofSeconds(30);
@@ -63,7 +66,8 @@ record ReindexRequest(
     skipFields = List.copyOf(skipFields);
     skipFields.forEach(field -> Names.requireToken(field, "skipped field"));
     require(
-        threads > 0 && threads <= MAX_THREADS, THREADS + " must be in [1, " + MAX_THREADS + "]");
+        threads >= AUTO && threads <= MAX_THREADS,
+        THREADS + " must be in [1, " + MAX_THREADS + "]");
     require(slices > 0 && slices <= MAX_THREADS, SLICES + " must be in [1, " + MAX_THREADS + "]");
     require(
         batchSize > 0 && batchSize <= MAX_BATCH, BATCH_SIZE + " must be in [1, " + MAX_BATCH + "]");
@@ -82,8 +86,10 @@ record ReindexRequest(
     require(
         params.get(SOURCE_USER) == null && params.get(SOURCE_PASSWORD) == null,
         "Source credentials belong in the handler configuration of a named source");
-    int threads =
-        params.getInt(THREADS, Math.min(MAX_THREADS, Runtime.getRuntime().availableProcessors()));
+    int threads = params.getInt(THREADS, AUTO);
+    require(
+        params.get(THREADS) == null || threads > AUTO,
+        THREADS + " must be in [1, " + MAX_THREADS + "]");
     SourceSpec source =
         sources.resolve(
             Optional.ofNullable(params.get(SOURCE)).filter(s -> !s.isBlank()),
@@ -103,7 +109,7 @@ record ReindexRequest(
             params.getBool(DRY_RUN, false),
             params.getBool(COMMIT_SOURCE, true),
             threads,
-            params.getInt(SLICES, threads),
+            params.getInt(SLICES, threads == AUTO ? DEFAULT_SLICES : threads),
             params.getInt(BATCH_SIZE, 500),
             Duration.ofSeconds(params.getLong(SETTLE, 5)),
             Duration.ofSeconds(params.getLong(LEASE, 600)),
@@ -175,6 +181,10 @@ record ReindexRequest(
 
   boolean inPlace(String targetCollection) {
     return source.local() && source.collection().equals(targetCollection);
+  }
+
+  int threadsOr(int automatic) {
+    return threads == AUTO ? automatic : threads;
   }
 
   ScopeSpec scope(Optional<String> range, Optional<String> routeField) {

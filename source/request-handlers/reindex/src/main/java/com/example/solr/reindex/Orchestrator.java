@@ -34,6 +34,8 @@ final class Orchestrator implements Runnable {
   private static final Duration SAVE_INTERVAL = Duration.ofSeconds(5);
   private static final Duration BEST_EFFORT_WAIT = Duration.ofSeconds(30);
   private static final int MAX_POLL_FAILURES = 20;
+  private static final Duration REPLICA_WAIT = Duration.ofMinutes(30);
+  private static final String RECOVERING = "_recovering";
   private static final String SUCCEEDED = "succeeded";
   private static final String FAILED = "failed";
 
@@ -176,8 +178,11 @@ final class Orchestrator implements Runnable {
       }
       fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), Map.of()));
       commitTarget();
-      return summarize(
-          fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, before, Map.of())));
+      Map<String, Object> verified =
+          summarize(
+              fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, before, Map.of())));
+      awaitHealthyReplicas();
+      return verified;
     }
     Map<String, Mark> marks = marks(current);
     commitSource();
@@ -194,8 +199,65 @@ final class Orchestrator implements Runnable {
     commitTarget();
     fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
     commitTarget();
-    return summarize(
-        fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
+    Map<String, Object> verified =
+        summarize(fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
+    awaitHealthyReplicas();
+    return verified;
+  }
+
+  private void awaitHealthyReplicas() {
+    record.phase("replicas");
+    save(true);
+    Instant deadline = Instant.now().plus(REPLICA_WAIT);
+    while (true) {
+      List<String> lagging = laggingReplicas();
+      if (lagging.isEmpty()) {
+        return;
+      }
+      if (Instant.now().isAfter(deadline)) {
+        throw new SolrException(
+            ErrorCode.SERVER_ERROR,
+            "Target replicas "
+                + lagging
+                + " did not catch up with their leaders within "
+                + REPLICA_WAIT.toMinutes()
+                + " minutes");
+      }
+      unwanted()
+          .ifPresent(
+              e -> {
+                throw e;
+              });
+      renewSnapshots();
+      Sleeps.sleep(POLL);
+    }
+  }
+
+  private List<String> laggingReplicas() {
+    ClusterState state = targetState.get();
+    Set<String> live = state.getLiveNodes();
+    List<String> lagging = new ArrayList<>();
+    state
+        .getCollection(record.collection())
+        .getActiveSlices()
+        .forEach(
+            slice -> {
+              Map<String, Long> terms = store.shardTerms(record.collection(), slice.getName());
+              long highest =
+                  terms.entrySet().stream()
+                      .filter(e -> !e.getKey().endsWith(RECOVERING))
+                      .mapToLong(Map.Entry::getValue)
+                      .max()
+                      .orElse(0);
+              slice.getReplicas().stream()
+                  .filter(
+                      replica ->
+                          !replica.isActive(live)
+                              || terms.containsKey(replica.getName() + RECOVERING)
+                              || terms.getOrDefault(replica.getName(), highest) < highest)
+                  .forEach(replica -> lagging.add(replica.getCoreName()));
+            });
+    return lagging;
   }
 
   private Map<String, Object> mirror() {
