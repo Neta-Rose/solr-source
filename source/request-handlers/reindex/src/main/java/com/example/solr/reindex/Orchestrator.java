@@ -104,8 +104,13 @@ final class Orchestrator implements Runnable {
   void recoverFrom(Optional<Map<String, Object>> previous) {
     abandoned =
         previous
-            .filter(map -> JobStore.LOST.equals(map.get(Wire.STATE)))
+            .filter(map -> !JobRecord.State.RUNNING.name().equals(map.get(Wire.STATE)))
             .filter(map -> Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD)));
+    abandoned.ifPresent(
+        map -> {
+          record.holdReadOnly(true);
+          record.installs(JobRecord.installs(map));
+        });
   }
 
   @Override
@@ -164,6 +169,9 @@ final class Orchestrator implements Runnable {
       }
     }
     setReadOnly(false);
+    record.installs(List.of());
+    record.holdReadOnly(false);
+    save(true);
   }
 
   private Map<String, Object> reprocess() {
@@ -285,12 +293,17 @@ final class Orchestrator implements Runnable {
       record.installs(installs.stream().map(Assignment::toMap).toList());
       save(true);
       Round installed = round("install", installs, true);
-      if (!installed.allSucceeded() || !sameReplicas(current)) {
+      if (!installed.allSucceeded()) {
         writable = discard(installs);
-        throw installed.allSucceeded()
-            ? new SolrException(
-                ErrorCode.SERVER_ERROR, "Target replicas changed while the mirror was installed")
-            : installed.failure();
+        throw installed.failure();
+      }
+      if (!sameReplicas(current)) {
+        discard(installs);
+        writable = false;
+        throw new SolrException(
+            ErrorCode.SERVER_ERROR,
+            "Target replicas changed while the mirror was installed; the collection stays"
+                + " read-only until replicas that were not part of the mirror are removed");
       }
       record.installs(List.of());
       save(true);
@@ -581,6 +594,10 @@ final class Orchestrator implements Runnable {
         } catch (RuntimeException e) {
           if (failures.merge(assignment, 1, Integer::sum) >= MAX_POLL_FAILURES) {
             done.put(assignment, new Status("unreachable", Map.of(), Failures.describe(e)));
+            if (failFast && !aborted) {
+              abortTargets(cores(assignments));
+              aborted = true;
+            }
           }
           continue;
         }

@@ -91,8 +91,10 @@ final class CopyLedger implements Closeable {
 
   static Reader open(SolrCore core, String job) throws IOException {
     Directory directory = FSDirectory.open(location(core, job));
+    ChecksumIndexInput input = null;
     try {
-      return new Reader(directory, directory.openChecksumInput(SORTED));
+      input = directory.openChecksumInput(SORTED);
+      return new Reader(directory, input);
     } catch (NoSuchFileException e) {
       IOUtils.closeWhileHandlingException(directory);
       throw new SolrException(
@@ -102,6 +104,9 @@ final class CopyLedger implements Closeable {
               + " on "
               + core.getName()
               + "; the shard leader changed since the copy, so the job must be restarted");
+    } catch (IOException | RuntimeException e) {
+      IOUtils.closeWhileHandlingException(input, directory);
+      throw e;
     }
   }
 

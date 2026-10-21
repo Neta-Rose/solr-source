@@ -5,6 +5,7 @@ import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.schema.SchemaField;
+import org.apache.solr.schema.StrField;
 import org.apache.solr.update.processor.DistributedUpdateProcessorFactory;
 import org.apache.solr.update.processor.NoOpDistributingUpdateProcessorFactory;
 import org.apache.solr.update.processor.UpdateRequestProcessorChain;
@@ -17,6 +18,9 @@ final class Preflight {
     SchemaField version = core.getLatestSchema().getFieldOrNull(CommonParams.VERSION_FIELD);
     if (version == null || !version.hasDocValues()) {
       throw new SolrException(ErrorCode.BAD_REQUEST, "The target _version_ field needs docValues");
+    }
+    if (!(core.getLatestSchema().getUniqueKeyField().getType() instanceof StrField)) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "The target uniqueKey must be a string field");
     }
     if (request.mode() == Mode.MIRROR) {
       return;

@@ -167,12 +167,13 @@ final class NodeServices implements Closeable {
   private static void sweep(SolrCore core, JobStore store) {
     String collection = core.getCoreDescriptor().getCollectionName();
     try {
+      if (store.busy(collection)) {
+        return;
+      }
       MirrorShard.sweep(core, LEFTOVER_AGE);
       for (String job : CopyLedger.jobs(core).toList()) {
-        if (!store.ownedBy(collection, job)) {
-          log.info("Removing copy ledger of finished reindex job {} on {}", job, core.getName());
-          CopyLedger.discard(core, job);
-        }
+        log.info("Removing copy ledger of finished reindex job {} on {}", job, core.getName());
+        CopyLedger.discard(core, job);
       }
     } catch (IOException | RuntimeException e) {
       log.warn("Could not sweep reindex leftovers on {}", core.getName(), e);

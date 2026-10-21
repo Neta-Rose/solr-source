@@ -123,10 +123,9 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
     Orchestrator orchestrator = new Orchestrator(record, services, handler);
     orchestrator.preflight();
     JobStore store = services.jobStore();
-    Optional<Map<String, Object>> previous = store.load(collection);
+    orchestrator.recoverFrom(store.load(collection));
     store.claim(collection, record.id(), record.toMap());
     try {
-      orchestrator.recoverFrom(previous);
       services.launch(record.id(), orchestrator);
     } catch (RuntimeException e) {
       store.release(collection, record.id());

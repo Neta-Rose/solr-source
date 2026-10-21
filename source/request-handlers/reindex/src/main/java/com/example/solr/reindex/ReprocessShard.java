@@ -27,7 +27,6 @@ import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.DocCollection;
-import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.ExecutorUtil;
@@ -89,14 +88,10 @@ final class ReprocessShard {
 
   private Map<String, Object> mark() throws IOException {
     Instant deadline = Instant.now().plus(MAX_CLOCK_WAIT);
-    while (true) {
-      long mark = writer.mark();
-      writer.commitLocally();
-      SourceSnapshot baseline = snapshots.pin(core, spec.request().lease());
-      if (baseline.maxVersion() < mark) {
-        return Map.of("mark", mark, "baseline", baseline.id());
-      }
-      snapshots.release(baseline.id());
+    writer.commitLocally();
+    long indexed = indexedVersionCeiling();
+    long mark = writer.mark();
+    while (mark <= indexed) {
       if (Instant.now().isAfter(deadline)) {
         throw new SolrException(
             ErrorCode.SERVER_ERROR,
@@ -106,6 +101,19 @@ final class ReprocessShard {
                 + " check clock synchronisation");
       }
       Sleeps.sleep(Duration.ofMillis(100), cancellation);
+      mark = writer.mark();
+    }
+    writer.commitLocally();
+    SourceSnapshot baseline = snapshots.pin(core, spec.request().lease());
+    return Map.of("mark", mark, "baseline", baseline.id());
+  }
+
+  private long indexedVersionCeiling() throws IOException {
+    SourceSnapshot probe = snapshots.pin(core, spec.request().lease());
+    try {
+      return probe.maxVersion();
+    } finally {
+      snapshots.release(probe.id());
     }
   }
 
@@ -130,7 +138,7 @@ final class ReprocessShard {
     int cores = Runtime.getRuntime().availableProcessors();
     int threads =
         Math.min(
-            spec.request().threadsOr(Math.max(1, cores / leadersOnThisNode())),
+            spec.request().threadsOr(Math.max(1, cores / replicasOnThisNode())),
             WRITERS_PER_CORE * cores);
     ExecutorService writers =
         ExecutorUtil.newMDCAwareFixedThreadPool(
@@ -154,7 +162,7 @@ final class ReprocessShard {
     return progress.toMap();
   }
 
-  private int leadersOnThisNode() {
+  private int replicasOnThisNode() {
     CloudDescriptor cloud = core.getCoreDescriptor().getCloudDescriptor();
     String node = core.getCoreContainer().getZkController().getNodeName();
     DocCollection collection =
@@ -162,13 +170,7 @@ final class ReprocessShard {
             .getZkController()
             .getClusterState()
             .getCollection(cloud.getCollectionName());
-    return (int)
-        Math.max(
-            1,
-            collection.getActiveSlices().stream()
-                .map(Slice::getLeader)
-                .filter(leader -> leader != null && node.equals(leader.getNodeName()))
-                .count());
+    return Math.max(1, collection.getReplicasOnNode(node).size());
   }
 
   private Map<String, Object> converge() throws IOException {

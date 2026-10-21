@@ -126,6 +126,10 @@ final class JobStore {
         });
   }
 
+  boolean busy(String collection) {
+    return zookeeper(() -> runningJob(collection).isPresent());
+  }
+
   boolean ownedBy(String collection, String job) {
     return zookeeper(() -> owns(collection, job));
   }
