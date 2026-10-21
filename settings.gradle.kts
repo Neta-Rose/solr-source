@@ -1,5 +1,5 @@
 pluginManagement {
-    includeBuild("build-logic")
+    includeBuild("gradle/build-logic")
 }
 
 dependencyResolutionManagement {
@@ -11,10 +11,16 @@ dependencyResolutionManagement {
 
 rootProject.name = "solr-plugins"
 
-include("test-support", "deployment-tests")
+val testing = rootDir.resolve("source/testing")
+
+mapOf("test-support" to "support", "deployment-tests" to "deployment").forEach { (name, dir) ->
+    include(name)
+    project(":$name").projectDir = testing.resolve(dir)
+}
 
 val pluginProjects =
     rootDir.resolve("source").walkTopDown()
+        .onEnter { it != testing }
         .filter { it.resolve("build.gradle.kts").isFile }
         .map { dir ->
             include(dir.name)

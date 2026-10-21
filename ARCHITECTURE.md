@@ -5,7 +5,7 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 
 ## Build
 
-- **`build-logic`** is an included build with two convention plugins. `java-conventions`: Java 21
+- **`gradle/build-logic`** is an included build with two convention plugins. `java-conventions`: Java 21
   toolchain, `-Xlint:all -Werror`, Error Prone, Spotless with google-java-format.
   `solr-plugin`: `solr-core` as `compileOnly`, a `test` and an `integrationTest` JVM test suite
   (JUnit 5, AssertJ, jqwik, `test-support`). The root project resolves every plugin's runtime
@@ -26,7 +26,7 @@ a number that is wrong but plausible is worse than an error or an explicit warni
 | Pure logic, algebra, Lucene `Query`/`Weight` contracts | `src/test` | JUnit 5, AssertJ, jqwik, in-memory Lucene index |
 | Behaviour inside Solr | `src/integrationTest` | `EmbeddedSolrExtension` (one core per class) |
 | Distributed behaviour | `src/integrationTest` | `SolrCloudExtension` (`MiniSolrCloudCluster` + ZooKeeper, in-process) |
-| Deployable config sets | `deployment-tests` | every `configs/*` booted with all plugin jars |
+| Deployable config sets | `source/testing/deployment` | every `configs/*` booted with all plugin jars |
 
 - **Properties over examples where a law exists.** Shard merging is associative and commutative,
   with an identity; the wire codec round-trips; the tokenizer never exceeds its limit,
@@ -197,7 +197,7 @@ A translator to stock span queries; no custom `Query`, `Weight` or `Scorer`.
 
 ## Deployment
 
-- `docker/Dockerfile` layers the jars, a console + rolling-file `log4j2.xml` for the server, a
+- `ci/Dockerfile` layers the jars, a console + rolling-file `log4j2.xml` for the server, a
   console-only `log4j2-console.xml` for the CLI (which has no log directory), and `solr.xml`.
 - `compose/docker-compose.yaml`: ZooKeeper ensemble, `solr1`, optional `solr2`/`solr3` (`multi`)
   and a coordinator node (`coordinator`). Solr 10 node roles take `overseer:disallowed`, not
