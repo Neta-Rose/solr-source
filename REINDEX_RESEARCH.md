@@ -120,150 +120,59 @@ Any reindex that goes through `/update` hits these:
     (`CoreAdminHandler.java:159, 435-460`).
   - `ClusterSingleton` / container plugins are candidates for a cluster-level orchestrator.
 
-## 4. Proposal: shard-local snapshot rebuild
+## 4. Requirements (from the user)
 
-The core idea is that **every shard rebuilds itself, on its own node, from a pinned local snapshot,
-on all cores at once, writing segments directly**. Documents never cross the network and are never
-serialized. Replicas receive finished segment files instead of re-analyzing. Nothing becomes
-visible until every shard has been verified, and then a single alias flip publishes it.
+- **Solr → Solr, cross-cluster.** Typical case: two production clusters A and B. B lost updates
+  (e.g. network errors), so B is rebuilt from A.
+- **No write freeze.** A and B keep serving reads and writes for the whole run.
+- **Same shard layout usually, not always.** Different shard counts must also be efficient.
+- **NRT replicas, on k8s.** Each pod has one or more replicas and a PowerFlex mount.
+- **Solr 9 (standard) and 10.**
+- **Saturate CPU and bandwidth.** The current options are single-threaded and synchronous.
+- **Update processors.** Default: replace-semantics replay. Atomic-update replay is an option.
+  Delete-by-query is used.
 
-```
-            ┌──────────────── orchestrator (one node; job state in ZK, CAS-versioned) ───────────────┐
-            │ 1 preflight  2 fence+commit  3 pin  4 build (all shards in parallel)  5 verify  6 install  7 flip │
-            └───────┬─────────────────────────────────────────────────────────────────────────────────┘
-                    │ async CoreAdmin REINDEXCORE per source shard leader (REQUESTSTATUS polling)
-   node A           ▼                                   node B
-   ┌───────────────────────────────────────┐            ┌──────── same, for its shards ──────┐
-   │ pinned commit of S.shard1 (leader)    │
-   │   leaf tasks ─► merge-instance stored │
-   │   fields + DV ─► SolrInputDocument    │   T threads, one DWPT each
-   │   ─► DocumentBuilder (TARGET schema)  │──► standalone SolrIndexWriter
-   │                                       │       dataDir(T.shard1)/index.<job>
-   └───────────────────────────────────────┘
-```
+## 5. Design direction
 
-### 4.1 Phases
+Two modes, one framework:
 
-1. **Preflight (fails before touching anything).**
-   - Diff the source schema against the target schema. **Refuse** if any source field is
-     unrecoverable (indexed, not stored, no DV), unless it is a copyField target or explicitly
-     listed in `allowLoss`.
-   - Warn about multi-valued DV-only fields, whose values come back sorted.
-   - Check the target config loads, and check disk headroom on every node (≥ source index size
-     plus margin).
-2. **Fence + commit.**
-   - Set the source `readOnly` via a real MODIFYCOLLECTION, which reloads the cores. Wait until
-     every replica reports `core.readOnly`.
-   - Hard-commit every shard so no uncommitted docs are missed. This avoids REINDEXCOLLECTION's
-     race.
-   - *(Future option: no write freeze. Buffer with `UpdateLog.bufferUpdates()`, or replay docs
-     with `_version_ > snapshot max` before the flip.)*
-3. **Pin.** On each source shard leader, pin the commit (`getAndSaveLatestCommit`). Record the
-   generation, `numDocs`, max `_version_` and an id-set digest in the job znode.
-4. **Build, in parallel across all shards.** On each source leader's node:
-   - Leaf tasks, with big leaves split by docID range, each own a merge-instance stored-fields
-     reader and its own DV iterators. They skip `liveDocs`-deleted docs.
-   - Docs are reconstructed with RTG's rules: drop copyField targets, keep `_version_`, rebuild
-     nested blocks in order.
-   - Writes go to a standalone `SolrIndexWriter` built from the **target** schema/config. It uses
-     a large RAM buffer, `addDocuments` with no delete terms (fresh index), no tlog, and NoMerge
-     or a wide TieredMergePolicy with a bounded final merge.
-   - The writer's directory is the target replica's sibling `index.<job>` dir. The target shard's
-     replicas are placed on the same nodes as the source leaders (`createNodeSet`), so the
-     install is a rename, not a copy.
-   - If the shard count changes, each task routes docs to per-target-range writers using
-     `DocRouter.Range.includes(sliceHash(id))`.
-   - Thread budget is per node, shared across that node's cores.
-5. **Verify, before anything is visible.** Per target shard:
-   - `numDocs` equals the source count for its hash range.
-   - The id-set digest matches. This is an order-independent 128-bit sum of id hashes, computed
-     on both sides.
-   - `CheckIndex`-lite: open a reader, check that segments are readable and the commit user data
-     carries the job id.
-   - Any mismatch, any per-doc failure (no silent skipping) or any lost task ⇒ abort. The source
-     is untouched.
-6. **Install.**
-   - On the target leader, switch atomically: `modifyIndexProps` → `newIndexWriter` → new
-     searcher.
-   - Replicas take a full copy through IndexFetcher, or `INSTALLSHARDDATA`. Mode `rebuildOn=all`
-     instead rebuilds on every replica node from its own local source replica: RF× CPU but zero
-     network. NRT only.
-   - Wait for all replicas to be active and their fingerprints to equal the leader's.
-7. **Flip.**
-   - Do a CAS update of the alias. Wait until every live node's `ZkStateReader` sees the new
-     aliases version (no `sleep(100)`).
-   - The old collection **stays readOnly**, so a stale client fails loudly instead of losing
-     writes. It is kept for rollback until an explicit `finalize` (or a TTL) deletes it.
+| | `reprocess` | `mirror` |
+|---|---|---|
+| When | Chain or schema changed; full reindex | B must just match A |
+| Data moved | Stored docs (javabin stream) | Segment files |
+| Target CPU | Chain + analysis, multithreaded | Zero (file copy), or filtered `addIndexes` if the shard count differs |
+| Keeps indexed-only fields | No (stored/DV only) | Yes |
+| Version constraint | Any | Target Lucene major ≥ source (9→9, 9→10, 10→10) |
 
-### 4.2 Hermeticity properties this gives
+### 5.1 Pipeline (both modes)
 
-- **Atomic visibility.** Readers see the old collection or the complete, verified new one, never
-  a mix.
-- **No silent loss.** Exact count and digest checks per shard before the flip. Every failure is
-  fatal by default.
-- **Crash-safe and idempotent.**
-  - All intermediate state lives in job-scoped dirs and job-scoped ZK nodes, written with CAS.
-  - A crashed orchestrator or a lost node means the job is resumed or cleanly aborted from its
-    znode. The source is never modified apart from the readOnly flag, and abort clears that.
-  - Leader failover during the build restarts only that shard's task, from a commit pinned on
-    the new leader. Counts are still verified.
-- **Exclusive.** One job per source, enforced with a CAS-created znode (a `create` that fails if
-  the node exists), not a read-then-write.
-- **Point-in-time.** Every shard is read from one pinned commit taken after the fence and a hard
-  commit.
-- **Reversible.** The old collection is untouched and readOnly until `finalize`, so rollback is
-  one alias flip.
+1. **Create B′.** A new collection on B, with replicas placed like B's.
+2. **Start buffering.** Every update arriving at B's live collection is also captured for B′ and
+   held in order, the same way recovery uses `UpdateLog.bufferUpdates()`. This includes adds,
+   deletes and DBQ.
+3. **Pin the snapshot on A.** On each source shard: hard commit, pin the commit, record
+   `numDocs` and an id digest. Writes on A continue. Buffering must start *before* this step.
+4. **Transfer, all shards and all replicas in parallel.** Each B′ replica pulls its own hash
+   range from a source replica on A (spread across A's replicas to share load):
+   - `reprocess`: A streams the docs of its pinned commit as javabin. Each segment is scanned
+     once with the merge-instance stored-fields reader, with several streams per shard. On B′,
+     the chain runs in-process (no DUP), then a multithreaded standalone `SolrIndexWriter` writes
+     with no tlog. Fetching, processing and writing are pipelined with bounded queues.
+   - `mirror`: files of the pinned commit are fetched in parallel (IndexFetcher is sequential per
+     file today). If the shard count differs, a filtered `addIndexes` by hash range is used, as in
+     `SolrIndexSplitter`.
+5. **Verify** each B′ replica against A's snapshot: counts and id digest per hash range.
+6. **Install + replay.** Atomic `index.properties` switch, then replay the buffer in order. Full
+   docs replace, so overlap with the snapshot is idempotent. Then verify again.
+7. **Flip.** CAS update of B's alias to B′. The old collection is kept for rollback.
 
-### 4.3 Why it should be fast (to be proven by benchmark)
+### 5.2 Why deletes matter
 
-| Today | Proposed |
-|---|---|
-| 1 thread (DIH, daemon) or 1 thread per request | T threads × every shard leader at once; every node busy |
-| Quadratic `/select` paging | Sequential per-segment scan, block decompressed once |
-| JSON/javabin serialized 3-5× per doc | Zero serialization; in-process objects |
-| Analysis × RF | Analysis × 1; replicas get files |
-| tlog write + version lookup + delete term per doc | None of them (standalone writer, fresh index) |
-| Commit every 100×numShards docs | One commit per shard at the end |
-| Leader waits for slowest replica per batch | No replica traffic until the build is done |
+Only for step 6. A DBQ issued after the snapshot must also remove matching docs from B′. Ordered
+replay of the buffer handles this. A replayed DBQ takes the global update write lock, so the
+replay of a large DBQ-heavy buffer is the one serial tail.
 
-The expected ceiling is the cluster's total analysis throughput: about `cores × per-core
-analysis rate`, minus a bounded merge tail. I will measure it on a realistic corpus before
-claiming numbers. The remaining serial costs are the final merge (Lucene merges are
-single-threaded per merge in 10.3, so we leave N segments rather than forceMerge to 1) and the
-replica file copy (network-bound, sequential per file in IndexFetcher).
+## 6. Open questions
 
-### 4.4 Fit with this repo
-
-- A new module, `source/admin/fast-reindex` (auto-discovered by `settings.gradle.kts`).
-  - **Shard-local builder** = custom CoreAdmin action `REINDEXCORE` (async, expensive pool),
-    registered in `docker/solr.xml` under `<coreAdminHandlerActions>`.
-  - **Orchestrator** = a request handler or container plugin that drives the phases and stores
-    job state in ZK.
-- **Tests.**
-  - Unit: doc reconstruction (copyField drop, nested blocks, DV-as-stored, `_version_`), digest
-    algebra (order-independent, merge-associative), range routing.
-  - Integration: `SolrCloudExtension` needs a replicas option (it currently hard-codes RF=1).
-  - Oracles in the repo's style: a reindexed collection must return byte-identical stored
-    docs, identical query results, and identical facet counts versus a reference collection
-    built through `/update`.
-  - Fault injection: kill a task mid-build, fail one doc, lose a leader. In each case the source
-    stays served and nothing partial becomes visible.
-
-## 5. Open questions (these change the design)
-
-1. **Source of truth.**
-   - Is the reindex *from Solr's own stored/DV fields* (the model above, REINDEXCOLLECTION-like)?
-   - Or *from an external system* such as a DB (DIH-like)?
-   - If external, the shard-local read side is replaced by partitioned parallel extraction, while
-     the write/verify/install/flip half stays the same.
-2. **Writes during reindex.** Is a readOnly freeze for the duration acceptable, or must writes
-   continue (buffer + replay)?
-3. **Topology changes.** Same shard count and router, or resharding as part of reindex?
-4. **Update processors.** Are there processors whose output is *not* stored, so they must re-run?
-   The builder can run a configurable processor sub-chain locally.
-5. **Replica types and storage.**
-   - NRT, TLOG or PULL?
-   - Is a shared `BackupRepository` (S3/GCS/NFS) available for `INSTALLSHARDDATA`, or is
-     leader→replica copy preferred?
-6. **Unrecoverable fields.** Does your production schema have indexed-only (not stored, not DV)
-   fields that are not copyField targets?
+1. **How do writes reach B today?** The app sends to both clusters (dual-write), or A forwards
+   to B (CrossDC/mirroring), or something else. This decides where the buffer feed comes from.
