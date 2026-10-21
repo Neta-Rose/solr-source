@@ -50,12 +50,12 @@ source/<kind>/<module>/       one Gradle project per plugin (auto-discovered)
   src/test/                   unit tests, no Solr core
   src/integrationTest/        tests against a real Solr; resources hold the test config set
   src/jmh/                    benchmarks, where a module has them
-test-support/                 JUnit 5 fixtures: EmbeddedSolr(Extension), SolrCloudExtension
-deployment-tests/             loads every configs/* config set with all plugins
-build-logic/                  convention plugins: java-conventions, solr-plugin
+source/testing/support/       JUnit 5 fixtures: EmbeddedSolr(Extension), SolrCloudExtension
+source/testing/deployment/    loads every configs/* config set with all plugins
+gradle/build-logic/           convention plugins: java-conventions, solr-plugin, solr-benchmarks
 gradle/libs.versions.toml     every dependency version
 configs/                      config sets uploaded to ZooKeeper by `make configs`
-docker/, compose/             image and local SolrCloud
+ci/, compose/                 image and local SolrCloud
 ```
 
 ### Adding a plugin
