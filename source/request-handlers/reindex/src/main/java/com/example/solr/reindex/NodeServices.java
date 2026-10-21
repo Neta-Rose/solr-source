@@ -12,7 +12,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -32,9 +34,18 @@ final class NodeServices implements Closeable {
   private static final String KEY = NodeServices.class.getName();
   private static final Duration REMOTE_IDLE = ReindexRequest.MAX_LEASE.plusHours(1);
   private static final Duration LEFTOVER_AGE = Duration.ofHours(1);
+  private static final int MAX_IO_THREADS = 512;
 
   private final CoreContainer container;
-  private final ExecutorService io = Executors.newCachedThreadPool(serverThreads("reindex-io-"));
+  private final ExecutorService io =
+      new ThreadPoolExecutor(
+          0,
+          MAX_IO_THREADS,
+          1,
+          TimeUnit.MINUTES,
+          new SynchronousQueue<>(),
+          serverThreads("reindex-io-"),
+          new ThreadPoolExecutor.CallerRunsPolicy());
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor(
           new SolrNamedThreadFactory("reindex-housekeeping"));

@@ -287,11 +287,12 @@ final class MirrorShard {
       CompletableFuture<?>[] chunks =
           LongStream.iterate(0, offset -> offset < file.getValue(), offset -> offset + CHUNK)
               .mapToObj(
-                  offset ->
-                      CompletableFuture.runAsync(
-                          () ->
-                              fetchChunk(snapshot, file.getKey(), offset, target, permits, failed),
-                          io))
+                  offset -> {
+                    permits.acquireUninterruptibly();
+                    return CompletableFuture.runAsync(
+                            () -> fetchChunk(snapshot, file.getKey(), offset, target, failed), io)
+                        .whenComplete((ignored, error) -> permits.release());
+                  })
               .toArray(CompletableFuture[]::new);
       files.add(
           CompletableFuture.allOf(chunks).thenRunAsync(() -> verify(target, file.getValue()), io));
@@ -304,13 +305,7 @@ final class MirrorShard {
   }
 
   private void fetchChunk(
-      SnapshotRef snapshot,
-      String file,
-      long offset,
-      Path target,
-      Semaphore permits,
-      AtomicBoolean failed) {
-    permits.acquireUninterruptibly();
+      SnapshotRef snapshot, String file, long offset, Path target, AtomicBoolean failed) {
     try {
       cancellation.throwIfCancelled();
       if (failed.get()) {
@@ -333,8 +328,6 @@ final class MirrorShard {
       progress.bytes.add(bytes.length);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
-    } finally {
-      permits.release();
     }
   }
 
