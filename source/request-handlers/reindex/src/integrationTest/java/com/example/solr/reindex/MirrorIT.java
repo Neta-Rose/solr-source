@@ -1,0 +1,175 @@
+package com.example.solr.reindex;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.Map;
+import java.util.stream.IntStream;
+import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
+import org.apache.solr.common.SolrDocument;
+import org.apache.solr.common.cloud.CompositeIdRouter;
+import org.apache.solr.common.cloud.DocCollection;
+import org.apache.solr.common.cloud.Slice;
+import org.apache.solr.common.params.ModifiableSolrParams;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+class MirrorIT {
+
+  private static final int SOURCE_DOCS = 2500;
+  private static final String SOURCE = "src";
+
+  private static Cluster a;
+  private static Cluster b;
+
+  @BeforeAll
+  static void start() throws Exception {
+    a = Cluster.start(2);
+    b = Cluster.start(2);
+    a.create(SOURCE, 3, 1);
+    a.index(SOURCE, Corpus.documents(0, SOURCE_DOCS / 2));
+    a.index(SOURCE, Corpus.documents(SOURCE_DOCS / 2, SOURCE_DOCS));
+    a.deleteByQuery(SOURCE, "num:[0 TO 99]");
+  }
+
+  @AfterAll
+  static void stop() throws Exception {
+    try {
+      a.stop();
+    } finally {
+      b.stop();
+    }
+  }
+
+  @Test
+  void copiesWholeShardsIntoTheSameLayout() throws Exception {
+    String target = "same";
+    b.create(target, 3, 2);
+    b.index(target, IntStream.range(0, 40).mapToObj(Corpus::orphan).toList());
+
+    Map<String, Object> status = mirror(target);
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    long expected = SOURCE_DOCS - 100;
+    assertThat(b.count(target, "*:*")).isEqualTo(expected);
+    assertThat(b.count(target, "category:orphan")).isZero();
+    Map<String, SolrDocument> copied = b.documents(target, "*:*");
+    Map<String, SolrDocument> original = a.documents(SOURCE, "*:*");
+    assertThat(copied.keySet()).isEqualTo(original.keySet());
+    copied.forEach(
+        (id, doc) ->
+            assertThat(doc.getFieldValue("title"))
+                .isEqualTo(original.get(id).getFieldValue("title")));
+    assertThat(readOnly(target)).isFalse();
+    assertEveryReplicaHolds(target, expected);
+  }
+
+  @Test
+  void filtersAndReshardsWithoutAnalysis() throws Exception {
+    String target = "resharded";
+    b.create(target, 2, 1);
+
+    Map<String, Object> status = mirror(target, "fq", "category:cat-2");
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    long expected = a.count(SOURCE, "category:cat-2");
+    assertThat(b.count(target, "*:*")).isEqualTo(expected);
+    assertThat(b.count(target, "category:cat-2")).isEqualTo(expected);
+    assertDocumentsLiveInTheirOwnShard(target);
+    assertThat(readOnly(target)).isFalse();
+  }
+
+  @Test
+  void refusesADifferentSchemaAndLeavesTheTargetWritable() throws Exception {
+    String target = "mismatch";
+    b.uploadVariant(
+        "variant", "<field name=\"extra\" type=\"string\" indexed=\"true\" stored=\"true\"/>");
+    b.create(target, "variant", 1, 1);
+    b.index(target, IntStream.range(0, 5).mapToObj(Corpus::orphan).toList());
+
+    Map<String, Object> status = mirror(target);
+
+    assertThat(status.get("state")).isEqualTo("FAILED");
+    assertThat((String) status.get("error")).contains("identical schemas");
+    assertThat(b.count(target, "*:*")).isEqualTo(5);
+    assertThat(readOnly(target)).isFalse();
+  }
+
+  @Test
+  void failsCleanlyWhenTheSourceHandlerIsMissing() throws Exception {
+    String target = "unreachable";
+    b.create(target, 1, 1);
+    b.index(target, IntStream.range(0, 5).mapToObj(Corpus::orphan).toList());
+
+    Map<String, Object> status = mirror(target, "source.handler", "/missing");
+
+    assertThat(status.get("state")).isEqualTo("FAILED");
+    assertThat(b.count(target, "*:*")).isEqualTo(5);
+    assertThat(readOnly(target)).isFalse();
+  }
+
+  private Map<String, Object> mirror(String target, String... extra) throws Exception {
+    String[] pairs = new String[6 + extra.length];
+    System.arraycopy(
+        new String[] {"mode", "mirror", "source.zkHost", a.zkHost(), "source.collection", SOURCE},
+        0,
+        pairs,
+        0,
+        6);
+    System.arraycopy(extra, 0, pairs, 6, extra.length);
+    return b.run(target, pairs);
+  }
+
+  private static boolean readOnly(String collection) {
+    return b.state(collection).isReadOnly();
+  }
+
+  private static void assertEveryReplicaHolds(String collection, long expected) throws Exception {
+    DocCollection state = b.state(collection);
+    long total = 0;
+    for (Slice slice : state.getActiveSlices()) {
+      long perShard = -1;
+      for (var replica : slice.getReplicas()) {
+        ModifiableSolrParams params = new ModifiableSolrParams();
+        params.set("q", "*:*");
+        params.set("rows", 0);
+        params.set("distrib", false);
+        long found;
+        try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
+          found = client.query(replica.getCoreName(), params).getResults().getNumFound();
+        }
+        if (perShard < 0) {
+          perShard = found;
+        }
+        assertThat(found).as("replica %s", replica.getCoreName()).isEqualTo(perShard);
+      }
+      total += perShard;
+    }
+    assertThat(total).isEqualTo(expected);
+  }
+
+  private static void assertDocumentsLiveInTheirOwnShard(String collection) throws Exception {
+    DocCollection state = b.state(collection);
+    CompositeIdRouter router = new CompositeIdRouter();
+    for (Slice slice : state.getActiveSlices()) {
+      var replica = slice.getLeader();
+      ModifiableSolrParams params = new ModifiableSolrParams();
+      params.set("q", "*:*");
+      params.set("rows", 100_000);
+      params.set("fl", "id");
+      params.set("distrib", false);
+      try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
+        client
+            .query(replica.getCoreName(), params)
+            .getResults()
+            .forEach(
+                doc -> {
+                  String id = (String) doc.getFieldValue("id");
+                  assertThat(slice.getRange().includes(router.sliceHash(id, null, null, null)))
+                      .as("%s in %s", id, slice.getName())
+                      .isTrue();
+                });
+      }
+    }
+  }
+}
