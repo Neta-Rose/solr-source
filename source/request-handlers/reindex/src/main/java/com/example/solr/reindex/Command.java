@@ -9,6 +9,7 @@ enum Command {
   START("start"),
   STATUS("status"),
   ABORT("abort"),
+  SOURCE_DESCRIBE("source.describe"),
   SOURCE_PIN("source.pin"),
   SOURCE_SCOPE("source.scope"),
   SOURCE_DOCS("source.docs"),
@@ -18,6 +19,7 @@ enum Command {
   SOURCE_MANIFEST("source.manifest"),
   SOURCE_FILE("source.file"),
   SOURCE_RELEASE("source.release"),
+  SOURCE_RENEW("source.renew"),
   TARGET_DESCRIBE("target.describe"),
   TARGET_RUN("target.run"),
   TARGET_STATUS("target.status"),
@@ -33,8 +35,15 @@ enum Command {
     return wireName;
   }
 
-  boolean internal() {
-    return wireName.indexOf('.') > 0;
+  boolean nodeOnly() {
+    return wireName.startsWith("target.");
+  }
+
+  boolean idempotent() {
+    return switch (this) {
+      case START, ABORT, SOURCE_PIN, TARGET_RUN -> false;
+      default -> true;
+    };
   }
 
   static Command parse(String value) {
@@ -43,6 +52,9 @@ enum Command {
         .filter(command -> command.wireName.equals(normalized))
         .findFirst()
         .orElseThrow(
-            () -> new SolrException(ErrorCode.BAD_REQUEST, "Unknown command '" + value + "'"));
+            () ->
+                new SolrException(
+                    ErrorCode.BAD_REQUEST,
+                    "Unknown command '" + value + "', expected start, status or abort"));
   }
 }

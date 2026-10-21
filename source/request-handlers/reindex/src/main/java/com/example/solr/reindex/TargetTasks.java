@@ -3,6 +3,7 @@ package com.example.solr.reindex;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -17,29 +18,48 @@ import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.core.CoreContainer;
 import org.apache.solr.core.SolrCore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class TargetTasks implements Closeable {
 
+  private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
   private static final Duration RETENTION = Duration.ofHours(1);
 
   private final ConcurrentMap<String, Task> tasks = new ConcurrentHashMap<>();
+  private final ConcurrentMap<String, String> mirroring = new ConcurrentHashMap<>();
   private final CoreContainer container;
   private final Executor io;
+  private final SourceSnapshots snapshots;
 
-  TargetTasks(CoreContainer container, Executor io) {
+  TargetTasks(CoreContainer container, Executor io, SourceSnapshots snapshots) {
     this.container = container;
     this.io = io;
+    this.snapshots = snapshots;
   }
 
   void start(String coreName, String step, PhaseSpec spec, Rpc source, BooleanSupplier wanted) {
     String key = key(spec.job(), coreName, step);
+    if (spec.phase().mirror() && mirroring.putIfAbsent(coreName, key) != null) {
+      throw new SolrException(
+          ErrorCode.CONFLICT, "Another mirror step is still running on " + coreName);
+    }
     Task task = new Task(spec, wanted);
     if (tasks.putIfAbsent(key, task) != null) {
+      mirroring.remove(coreName, key);
       throw new SolrException(ErrorCode.CONFLICT, "Step " + step + " already started");
     }
     task.result =
         CompletableFuture.supplyAsync(() -> execute(coreName, task, source), io)
-            .whenComplete((result, error) -> task.finished.set(Instant.now()));
+            .whenComplete(
+                (result, error) -> {
+                  task.finished.set(Instant.now());
+                  mirroring.remove(coreName, key);
+                  if (error != null) {
+                    log.error(
+                        "Reindex job {} step {} failed on {}", spec.job(), step, coreName, error);
+                  }
+                });
   }
 
   Map<String, Object> status(String job, String coreName, String step) {
@@ -55,7 +75,7 @@ final class TargetTasks implements Closeable {
       status.put(Wire.STATE, "running");
     } else if (result.isCompletedExceptionally()) {
       status.put(Wire.STATE, "failed");
-      status.put(Wire.ERROR, describe(result));
+      status.put(Wire.ERROR, Failures.describe(result));
     } else {
       status.put(Wire.STATE, "succeeded");
       status.put(Wire.RESULT, result.join());
@@ -99,19 +119,11 @@ final class TargetTasks implements Closeable {
       }
       return task.spec.phase().mirror()
           ? new MirrorShard(core, task.spec, source, io, task.cancellation, task.progress).run()
-          : new ReprocessShard(core, task.spec, source, io, task.cancellation, task.progress).run();
+          : new ReprocessShard(
+                  core, task.spec, source, io, task.cancellation, task.progress, snapshots)
+              .run();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
-    }
-  }
-
-  private static String describe(CompletableFuture<?> result) {
-    try {
-      result.join();
-      return "";
-    } catch (RuntimeException e) {
-      Throwable cause = e.getCause() == null ? e : e.getCause();
-      return cause.getClass().getSimpleName() + ": " + cause.getMessage();
     }
   }
 

@@ -1,17 +1,19 @@
 package com.example.solr.reindex;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.CommonParams;
@@ -19,7 +21,9 @@ import org.apache.solr.core.IndexDeletionPolicyWrapper;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.search.SolrIndexSearcher;
 
-final class SourceSnapshot implements Closeable {
+final class SourceSnapshot {
+
+  private static final int MAX_SCOPES = 16;
 
   private final String id;
   private final SolrCore core;
@@ -27,9 +31,12 @@ final class SourceSnapshot implements Closeable {
   private final SolrIndexSearcher searcher;
   private final long maxVersion;
   private final boolean blocks;
+  private final int createdMajor;
   private final Duration lease;
   private final ConcurrentMap<String, Scope> scopes = new ConcurrentHashMap<>();
+  private final ConcurrentMap<String, FixedBitSet> ranges = new ConcurrentHashMap<>();
   private final AtomicReference<Instant> touched = new AtomicReference<>(Instant.now());
+  private final AtomicInteger references = new AtomicInteger(1);
 
   private SourceSnapshot(
       String id, SolrCore core, IndexCommit commit, SolrIndexSearcher searcher, Duration lease)
@@ -41,6 +48,9 @@ final class SourceSnapshot implements Closeable {
     this.lease = lease;
     this.maxVersion = maxVersionOf(searcher);
     this.blocks = Scope.hasBlocks(searcher);
+    this.createdMajor =
+        SegmentInfos.readCommit(commit.getDirectory(), commit.getSegmentsFileName())
+            .getIndexCreatedVersionMajor();
   }
 
   static SourceSnapshot pin(String id, SolrCore core, Duration lease) throws IOException {
@@ -50,17 +60,7 @@ final class SourceSnapshot implements Closeable {
       throw new SolrException(ErrorCode.SERVICE_UNAVAILABLE, "Core has no commit point to pin");
     }
     try {
-      SolrIndexSearcher searcher =
-          new SolrIndexSearcher(
-              core,
-              core.getNewIndexDir(),
-              core.getLatestSchema(),
-              "reindex-" + id,
-              DirectoryReader.open(commit),
-              true,
-              false,
-              true,
-              core.getDirectoryFactory());
+      SolrIndexSearcher searcher = open(core, commit, id);
       try {
         return new SourceSnapshot(id, core, commit, searcher, lease);
       } catch (IOException | RuntimeException e) {
@@ -69,6 +69,26 @@ final class SourceSnapshot implements Closeable {
       }
     } catch (IOException | RuntimeException e) {
       policy.releaseCommitPoint(commit);
+      throw e;
+    }
+  }
+
+  private static SolrIndexSearcher open(SolrCore core, IndexCommit commit, String id)
+      throws IOException {
+    DirectoryReader reader = DirectoryReader.open(commit);
+    try {
+      return new SolrIndexSearcher(
+          core,
+          core.getNewIndexDir(),
+          core.getLatestSchema(),
+          "reindex-" + id,
+          reader,
+          true,
+          false,
+          true,
+          core.getDirectoryFactory());
+    } catch (IOException | RuntimeException e) {
+      reader.close();
       throw e;
     }
   }
@@ -97,8 +117,28 @@ final class SourceSnapshot implements Closeable {
     return blocks;
   }
 
-  void touch() {
-    touched.set(Instant.now());
+  int createdMajor() {
+    return createdMajor;
+  }
+
+  boolean acquire() {
+    for (int current = references.get(); current > 0; current = references.get()) {
+      if (references.compareAndSet(current, current + 1)) {
+        touched.set(Instant.now());
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void release() throws IOException {
+    if (references.decrementAndGet() == 0) {
+      try {
+        searcher.close();
+      } finally {
+        core.getDeletionPolicy().releaseCommitPoint(commit);
+      }
+    }
   }
 
   boolean expired(Instant now) {
@@ -106,29 +146,27 @@ final class SourceSnapshot implements Closeable {
   }
 
   Scope scope(ScopeSpec spec) {
-    return scopes.computeIfAbsent(spec.key(), key -> computeScope(spec));
+    Scope cached = scopes.get(spec.key());
+    if (cached != null) {
+      return cached;
+    }
+    if (scopes.size() >= MAX_SCOPES) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "Too many distinct scopes on snapshot " + id);
+    }
+    Scope computed = computeScope(spec);
+    Scope raced = scopes.putIfAbsent(spec.key(), computed);
+    return raced == null ? computed : raced;
   }
 
   private Scope computeScope(ScopeSpec spec) {
-    try (CoreRequest parser = new CoreRequest(core, spec.asQueryParams())) {
-      return Scope.compute(searcher, spec, parser);
-    } catch (IOException e) {
-      throw new SolrException(ErrorCode.SERVER_ERROR, "Failed to compute scope", e);
-    }
-  }
-
-  @Override
-  public void close() throws IOException {
-    try {
-      searcher.close();
-    } finally {
-      core.getDeletionPolicy().releaseCommitPoint(commit);
+    try (CoreRequest parser = new CoreRequest(core, spec.asQueryParams(), searcher)) {
+      return parser.call(() -> Scope.compute(searcher, spec, parser, ranges));
     }
   }
 
   private static long maxVersionOf(SolrIndexSearcher searcher) throws IOException {
     long max = 0;
-    for (LeafReaderContext leaf : searcher.getRawReader().leaves()) {
+    for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
       NumericDocValues versions = leaf.reader().getNumericDocValues(CommonParams.VERSION_FIELD);
       if (versions == null) {
         continue;

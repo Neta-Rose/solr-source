@@ -1,12 +1,16 @@
 package com.example.solr.reindex;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -30,6 +34,7 @@ import org.apache.lucene.index.FilterCodecReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReader;
@@ -49,11 +54,17 @@ import org.apache.solr.core.SolrCore;
 import org.apache.solr.core.StandardDirectoryFactory;
 import org.apache.solr.handler.SnapShooter;
 import org.apache.solr.search.SolrIndexSearcher;
+import org.apache.solr.update.SolrIndexWriter;
+import org.apache.solr.update.UpdateLog;
 import org.apache.solr.util.RefCounted;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class MirrorShard {
 
-  private static final int CHUNK = 8 << 20;
+  private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+  private static final int CHUNK = 1 << 20;
+  private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -92,59 +103,92 @@ final class MirrorShard {
   }
 
   private Map<String, Object> build() throws IOException {
+    if (documents(false) != 0) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "mirror needs an empty target collection");
+    }
+    String previous = currentIndexName();
     String indexName = "index." + timestamp();
     Path dataDir = Path.of(core.getDataDir());
+    Path destination = dataDir.resolve(indexName);
     List<Staged> staged = new ArrayList<>();
     try {
-      for (Plan.SourcePart part : spec.parts()) {
-        SnapshotRef snapshot = spec.before().get(part.slice());
-        SegmentManifest manifest = manifest(snapshot, spec.scope(part));
-        Path directory = dataDir.resolve("reindex-staging-" + spec.job() + "-" + part.slice());
-        download(snapshot, manifest, directory);
-        staged.add(new Staged(snapshot, manifest, directory));
-      }
+      List<CompletableFuture<Staged>> downloads =
+          spec.parts().stream()
+              .map(
+                  part ->
+                      CompletableFuture.supplyAsync(
+                          () ->
+                              stage(
+                                  part,
+                                  dataDir.resolve(
+                                      "reindex-staging-" + spec.job() + "-" + part.slice())),
+                          io))
+              .toList();
+      downloads.forEach(download -> staged.add(Rpc.join(download)));
       long expected = staged.stream().mapToLong(s -> s.manifest().count()).sum();
       if (staged.size() == 1 && staged.getFirst().wholeCommit()) {
-        Files.move(staged.getFirst().directory(), dataDir.resolve(indexName));
+        Files.move(staged.getFirst().directory(), destination);
+        restamp(destination);
       } else {
-        merge(staged, dataDir.resolve(indexName));
+        merge(staged, destination);
       }
-      return Map.of("index", indexName, Wire.COUNT, expected, "previous", currentIndexName());
+      return Map.of("index", indexName, Wire.COUNT, expected, "previous", previous);
+    } catch (IOException | RuntimeException e) {
+      IOUtils.rm(destination);
+      throw e;
     } finally {
       for (Staged stage : staged) {
-        deleteRecursively(stage.directory());
+        IOUtils.rm(stage.directory());
       }
     }
   }
 
   private Map<String, Object> install() throws IOException {
     String previous = currentIndexName();
-    String next = spec.index().orElseThrow();
-    switchTo(next);
-    long numDocs = numDocs();
+    switchTo(spec.index().orElseThrow());
+    long numDocs = documents(true);
     if (numDocs != spec.expected()) {
       switchTo(previous);
       throw new SolrException(
           ErrorCode.SERVER_ERROR,
           "Installed index holds " + numDocs + " documents, expected " + spec.expected());
     }
+    awaitClock(spec.clockFloor());
     return Map.of("previous", previous, Wire.COUNT, numDocs);
   }
 
   private Map<String, Object> rollback() throws IOException {
     String previous = spec.index().orElseThrow();
-    if (!previous.equals(currentIndexName())) {
+    String current = currentIndexName();
+    if (!previous.equals(current)) {
       switchTo(previous);
+      core.deleteNonSnapshotIndexFiles(Path.of(core.getDataDir()).resolve(current).toString());
     }
     return Map.of("index", previous);
   }
 
-  private Map<String, Object> commit() throws IOException {
+  private Map<String, Object> commit() {
     String previous = spec.index().orElseThrow();
-    if (!previous.equals(currentIndexName())) {
-      core.deleteNonSnapshotIndexFiles(Path.of(core.getDataDir()).resolve(previous).toString());
+    String current = currentIndexName();
+    if (!previous.equals(current)) {
+      try {
+        core.deleteNonSnapshotIndexFiles(Path.of(core.getDataDir()).resolve(previous).toString());
+      } catch (IOException | RuntimeException e) {
+        log.warn("Could not remove the replaced index {} of {}", previous, core.getName(), e);
+      }
     }
-    return Map.of("index", currentIndexName());
+    return Map.of("index", current);
+  }
+
+  private Staged stage(Plan.SourcePart part, Path directory) {
+    SnapshotRef snapshot = spec.before().get(part.slice());
+    try {
+      SegmentManifest manifest = manifest(snapshot, spec.scope(part));
+      download(snapshot, manifest, directory);
+      return new Staged(snapshot, manifest, directory);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   private SegmentManifest manifest(SnapshotRef snapshot, ScopeSpec scope) {
@@ -157,20 +201,26 @@ final class MirrorShard {
   private void download(SnapshotRef snapshot, SegmentManifest manifest, Path directory)
       throws IOException {
     Files.createDirectories(directory);
-    Semaphore permits = new Semaphore(spec.request().threads());
-    List<CompletableFuture<Void>> chunks = new ArrayList<>();
+    Semaphore permits = new Semaphore(Math.max(2, Math.min(32, spec.request().threads())));
+    List<CompletableFuture<Void>> files = new ArrayList<>();
     for (Map.Entry<String, Long> file : manifest.files().entrySet()) {
-      Path target = directory.resolve(file.getKey());
+      Path target = Names.resolveIndexFile(directory, file.getKey());
       Files.createFile(target);
-      LongStream.iterate(0, offset -> offset < file.getValue(), offset -> offset + CHUNK)
-          .mapToObj(
-              offset ->
-                  CompletableFuture.runAsync(
-                      () -> fetchChunk(snapshot, file.getKey(), offset, target, permits), io))
-          .forEach(chunks::add);
+      CompletableFuture<?>[] chunks =
+          LongStream.iterate(0, offset -> offset < file.getValue(), offset -> offset + CHUNK)
+              .mapToObj(
+                  offset ->
+                      CompletableFuture.runAsync(
+                          () -> fetchChunk(snapshot, file.getKey(), offset, target, permits), io))
+              .toArray(CompletableFuture[]::new);
+      files.add(
+          CompletableFuture.allOf(chunks).thenRunAsync(() -> verify(target, file.getValue()), io));
     }
-    Rpc.join(CompletableFuture.allOf(chunks.toArray(CompletableFuture[]::new)));
-    verifyChecksums(directory, manifest);
+    Rpc.join(CompletableFuture.allOf(files.toArray(CompletableFuture[]::new)));
+    try (FSDirectory staged = FSDirectory.open(directory)) {
+      staged.sync(manifest.files().keySet());
+      staged.syncMetaData();
+    }
   }
 
   private void fetchChunk(
@@ -200,27 +250,46 @@ final class MirrorShard {
     }
   }
 
-  private static void verifyChecksums(Path directory, SegmentManifest manifest) throws IOException {
-    try (Directory staged = FSDirectory.open(directory)) {
-      for (Map.Entry<String, Long> file : manifest.files().entrySet()) {
-        if (staged.fileLength(file.getKey()) != file.getValue()) {
-          throw new SolrException(ErrorCode.SERVER_ERROR, "Truncated transfer of " + file.getKey());
-        }
-        try (IndexInput input = staged.openInput(file.getKey(), IOContext.READONCE)) {
-          CodecUtil.checksumEntireFile(input);
-        }
+  private static void verify(Path file, long expectedLength) {
+    try (FSDirectory directory = FSDirectory.open(file.getParent())) {
+      String name = file.getFileName().toString();
+      if (directory.fileLength(name) != expectedLength) {
+        throw new SolrException(ErrorCode.SERVER_ERROR, "Truncated transfer of " + name);
       }
+      try (IndexInput input = directory.openInput(name, IOContext.READONCE)) {
+        CodecUtil.checksumEntireFile(input);
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private void restamp(Path destination) throws IOException {
+    try (Directory directory = FSDirectory.open(destination);
+        IndexWriter writer =
+            new IndexWriter(
+                directory,
+                writerConfig(IndexWriterConfig.OpenMode.APPEND)
+                    .setMergePolicy(NoMergePolicy.INSTANCE))) {
+      writer.setLiveCommitData(commitData().entrySet());
+      writer.commit();
     }
   }
 
   private void merge(List<Staged> staged, Path destination) throws IOException {
+    Set<Integer> majors =
+        staged.stream().map(s -> s.snapshot().createdMajor()).collect(Collectors.toSet());
+    if (majors.size() != 1) {
+      throw new SolrException(
+          ErrorCode.BAD_REQUEST, "Source shards were created by different Lucene versions");
+    }
     DirectoryFactory factory = core.getDirectoryFactory();
     Directory output =
         factory.get(
             destination.toString(),
             DirectoryFactory.DirContext.DEFAULT,
             core.getSolrConfig().indexConfig.lockType);
-    List<java.io.Closeable> resources = new ArrayList<>();
+    List<Closeable> resources = new ArrayList<>();
     try {
       List<CodecReader> selected = new ArrayList<>();
       for (Staged stage : staged) {
@@ -230,20 +299,34 @@ final class MirrorShard {
         resources.add(reader);
         selected.addAll(stage.filter(reader));
       }
-      IndexWriterConfig config = core.getSolrConfig().indexConfig.toIndexWriterConfig(core);
-      config.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
+      IndexWriterConfig config = writerConfig(IndexWriterConfig.OpenMode.CREATE);
+      config.setIndexCreatedVersionMajor(majors.iterator().next());
       config.setMergePolicy(new PerReaderMergePolicy(config.getMergePolicy()));
-      config.setCommitOnClose(false);
       try (IndexWriter writer = new IndexWriter(output, config)) {
         writer.addIndexes(selected.toArray(CodecReader[]::new));
-        writer.setLiveCommitData(
-            Map.of("commitTimeMSec", Long.toString(System.currentTimeMillis())).entrySet());
+        writer.setLiveCommitData(commitData().entrySet());
         writer.commit();
       }
     } finally {
       IOUtils.close(resources.reversed());
       factory.release(output);
     }
+  }
+
+  private IndexWriterConfig writerConfig(IndexWriterConfig.OpenMode mode) throws IOException {
+    IndexWriterConfig config = core.getSolrConfig().indexConfig.toIndexWriterConfig(core);
+    config.setCodec(core.getCodec());
+    config.setOpenMode(mode);
+    config.setCommitOnClose(false);
+    return config;
+  }
+
+  private Map<String, String> commitData() {
+    UpdateLog updateLog = core.getUpdateHandler().getUpdateLog();
+    long version = updateLog == null ? 0 : updateLog.getVersionInfo().getNewClock();
+    return Map.of(
+        SolrIndexWriter.COMMIT_TIME_MSEC_KEY, Long.toString(System.currentTimeMillis()),
+        SolrIndexWriter.COMMIT_COMMAND_VERSION, Long.toString(version));
   }
 
   private void switchTo(String indexName) throws IOException {
@@ -257,6 +340,27 @@ final class MirrorShard {
       core.getUpdateHandler().newIndexWriter(false);
       openSearcher();
       throw e;
+    }
+    UpdateLog updateLog = core.getUpdateHandler().getUpdateLog();
+    if (updateLog != null) {
+      updateLog.openRealtimeSearcher();
+    }
+  }
+
+  private void awaitClock(long floor) {
+    Instant deadline = Instant.now().plus(MAX_CLOCK_WAIT);
+    while ((System.currentTimeMillis() << 20) <= floor) {
+      if (Instant.now().isAfter(deadline)) {
+        throw new SolrException(
+            ErrorCode.SERVER_ERROR,
+            "The target clock is too far behind the source versions; check clock synchronisation");
+      }
+      try {
+        Thread.sleep(50);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new SolrException(ErrorCode.SERVER_ERROR, "Interrupted", e);
+      }
     }
   }
 
@@ -276,10 +380,10 @@ final class MirrorShard {
     }
   }
 
-  private long numDocs() {
+  private long documents(boolean liveOnly) {
     RefCounted<SolrIndexSearcher> searcher = core.getSearcher();
     try {
-      return searcher.get().numDocs();
+      return liveOnly ? searcher.get().numDocs() : searcher.get().maxDoc();
     } finally {
       searcher.decref();
     }
@@ -292,12 +396,6 @@ final class MirrorShard {
   private static String timestamp() {
     return DateTimeFormatter.ofPattern(SnapShooter.DATE_FMT, Locale.ROOT)
         .format(LocalDateTime.now(ZoneId.systemDefault()));
-  }
-
-  private static void deleteRecursively(Path directory) throws IOException {
-    if (Files.exists(directory)) {
-      IOUtils.rm(directory);
-    }
   }
 
   private record Staged(SnapshotRef snapshot, SegmentManifest manifest, Path directory) {

@@ -56,40 +56,52 @@ class ReconcileTest {
 
     @Test
     void keepsDocumentsTheSourceStillHas() {
-      Reconcile.Row row = row(Optional.of(50L), true, true);
-      assertThat(marks.shouldDelete(row)).isFalse();
-      assertThat(cleaning.shouldDelete(row)).isFalse();
+      Reconcile.Row row = row(Optional.of(50L), Optional.of(1L), Optional.of(1L));
+      assertThat(marks.goneAtSource(row)).isFalse();
+      assertThat(cleaning.goneAtSource(row)).isFalse();
+      assertThat(marks.refresh(row)).isFalse();
     }
 
     @Test
-    void deletesDocumentsTheSourceDeletedDuringTheRun() {
-      assertThat(marks.shouldDelete(row(Optional.of(50L), true, false))).isTrue();
+    void sweepsDocumentsTheSourceDeletedDuringTheRun() {
+      assertThat(marks.goneAtSource(row(Optional.of(50L), Optional.of(1L), Optional.empty())))
+          .isTrue();
     }
 
     @Test
-    void deletesCopiesWrittenDuringTheRunThatTheSourceNoLongerHas() {
-      assertThat(marks.shouldDelete(row(Optional.of(150L), false, false))).isTrue();
+    void sweepsCopiesOfDocumentsTheSourceDeletedEvenWhenWrittenAfterTheCopyMark() {
+      assertThat(marks.goneAtSource(row(Optional.of(150L), Optional.of(1L), Optional.empty())))
+          .isTrue();
     }
 
     @Test
     void keepsTargetOnlyDocumentsUnlessCleaning() {
-      Reconcile.Row row = row(Optional.of(50L), false, false);
-      assertThat(marks.shouldDelete(row)).isFalse();
-      assertThat(cleaning.shouldDelete(row)).isTrue();
+      Reconcile.Row row = row(Optional.of(150L), Optional.empty(), Optional.empty());
+      assertThat(marks.goneAtSource(row)).isFalse();
+      assertThat(cleaning.goneAtSource(row)).isTrue();
     }
 
     @Test
     void neverTouchesDocumentsChangedOnTheTargetAfterTheConvergeMark() {
-      Reconcile.Row row = row(Optional.of(250L), true, false);
-      assertThat(marks.shouldDelete(row)).isFalse();
-      assertThat(cleaning.shouldDelete(row)).isFalse();
+      Reconcile.Row gone = row(Optional.of(250L), Optional.of(1L), Optional.empty());
+      Reconcile.Row changed = row(Optional.of(250L), Optional.of(1L), Optional.of(2L));
+      assertThat(marks.goneAtSource(gone)).isFalse();
+      assertThat(cleaning.goneAtSource(gone)).isFalse();
+      assertThat(marks.refresh(changed)).isFalse();
+    }
+
+    @Test
+    void refreshesDocumentsTheSourceChangedDuringTheRun() {
+      assertThat(marks.refresh(row(Optional.of(50L), Optional.of(1L), Optional.of(2L)))).isTrue();
+      assertThat(marks.refresh(row(Optional.of(50L), Optional.empty(), Optional.of(2L)))).isTrue();
+      assertThat(marks.refresh(row(Optional.empty(), Optional.of(1L), Optional.of(2L)))).isFalse();
     }
 
     @Test
     void reportsDocumentsTheTargetLacks() {
-      assertThat(marks.missing(row(Optional.empty(), false, true))).isTrue();
-      assertThat(marks.missing(row(Optional.of(10L), false, true))).isFalse();
-      assertThat(marks.missing(row(Optional.empty(), true, false))).isFalse();
+      assertThat(marks.missing(row(Optional.empty(), Optional.empty(), Optional.of(1L)))).isTrue();
+      assertThat(marks.missing(row(Optional.of(10L), Optional.empty(), Optional.of(1L)))).isFalse();
+      assertThat(marks.missing(row(Optional.empty(), Optional.of(1L), Optional.empty()))).isFalse();
     }
 
     @Test
@@ -119,11 +131,15 @@ class ReconcileTest {
   }
 
   private static Reconcile.Row row(Optional<Long> target, boolean before, boolean after) {
-    return new Reconcile.Row(
-        "id",
+    return row(
         target,
         before ? Optional.of(1L) : Optional.empty(),
         after ? Optional.of(1L) : Optional.empty());
+  }
+
+  private static Reconcile.Row row(
+      Optional<Long> target, Optional<Long> before, Optional<Long> after) {
+    return new Reconcile.Row("id", target, before, after);
   }
 
   private static Iterator<IdVersion> iterator(Map<String, Long> side) {

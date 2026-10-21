@@ -9,6 +9,7 @@ final class Wire {
   static final String SCOPE_FILTER = "scope.fq";
   static final String SCOPE_RANGE = "scope.range";
   static final String SCOPE_ROUTE_FIELD = "scope.routeField";
+  static final String SCOPE_NOW = "scope.now";
   static final String SLICES = "slices";
   static final String FROM = "from";
   static final String TO = "to";

@@ -17,6 +17,10 @@ final class Reconcile {
     long targetVersion() {
       return target.map(Math::abs).orElse(0L);
     }
+
+    boolean changedAtSource() {
+      return after.isPresent() && !after.equals(before);
+    }
   }
 
   record Marks(long copy, long converge, boolean clean) {
@@ -25,15 +29,21 @@ final class Reconcile {
       return Math.abs(version) > converge;
     }
 
-    boolean shouldDelete(Row row) {
+    boolean refresh(Row row) {
       return row.target().isPresent()
-          && row.after().isEmpty()
-          && !liveOnTarget(row.targetVersion())
-          && (clean || row.targetVersion() > copy || row.before().isPresent());
+          && row.changedAtSource()
+          && !liveOnTarget(row.targetVersion());
     }
 
     boolean missing(Row row) {
       return row.after().isPresent() && row.target().isEmpty();
+    }
+
+    boolean goneAtSource(Row row) {
+      return row.target().isPresent()
+          && row.after().isEmpty()
+          && !liveOnTarget(row.targetVersion())
+          && (clean || row.before().isPresent());
     }
   }
 
@@ -67,17 +77,22 @@ final class Reconcile {
 
     @Override
     public boolean tryAdvance(Consumer<? super Row> action) {
-      Optional<String> smallest =
-          Stream.of(target.peek(), before.peek(), after.peek())
-              .flatMap(Optional::stream)
-              .map(IdVersion::id)
-              .min(SortedIds.ORDER);
-      if (smallest.isEmpty()) {
+      String id = smallest(smallest(target.head(), before.head()), after.head());
+      if (id == null) {
         return false;
       }
-      String id = smallest.get();
       action.accept(new Row(id, target.takeIf(id), before.takeIf(id), after.takeIf(id)));
       return true;
+    }
+
+    private static String smallest(String left, String right) {
+      if (left == null) {
+        return right;
+      }
+      if (right == null) {
+        return left;
+      }
+      return SortedIds.ORDER.compare(left, right) <= 0 ? left : right;
     }
   }
 
@@ -90,8 +105,8 @@ final class Reconcile {
       this.head = source.hasNext() ? source.next() : null;
     }
 
-    Optional<IdVersion> peek() {
-      return Optional.ofNullable(head);
+    String head() {
+      return head == null ? null : head.id();
     }
 
     Optional<Long> takeIf(String id) {

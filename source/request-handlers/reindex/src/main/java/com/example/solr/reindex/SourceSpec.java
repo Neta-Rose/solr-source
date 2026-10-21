@@ -7,11 +7,17 @@ import java.util.Map;
 import java.util.Optional;
 
 record SourceSpec(
+    Optional<String> name,
     Optional<String> zkHost,
     String collection,
     Optional<String> user,
-    Optional<String> password,
+    Optional<Secret> password,
     String handler) {
+
+  static SourceSpec remote(String zkHost) {
+    return new SourceSpec(
+        Optional.empty(), Optional.of(zkHost), "", Optional.empty(), Optional.empty(), "");
+  }
 
   boolean local() {
     return zkHost.isEmpty();
@@ -30,18 +36,18 @@ record SourceSpec(
   }
 
   Optional<Credentials> credentials() {
-    return user.map(name -> new Credentials(name, password.orElse("")));
+    return user.map(login -> new Credentials(login, password.map(Secret::value).orElse("")));
   }
 
   SourceSpec connectionKey() {
-    return new SourceSpec(zkHost, "", user, password, "");
+    return new SourceSpec(name, zkHost, "", user, password, "");
   }
 
   Map<String, Object> toMap() {
     Map<String, Object> map = new LinkedHashMap<>();
+    name.ifPresent(value -> map.put("name", value));
     zkHost.ifPresent(value -> map.put("zkHost", value));
     map.put("collection", collection);
-    user.ifPresent(value -> map.put("user", value));
     map.put("handler", handler);
     return map;
   }
@@ -52,5 +58,11 @@ record SourceSpec(
     return Arrays.stream(hosts.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
   }
 
-  record Credentials(String user, String password) {}
+  record Credentials(String user, String password) {
+
+    @Override
+    public String toString() {
+      return "Credentials[user=" + user + ", password=****]";
+    }
+  }
 }

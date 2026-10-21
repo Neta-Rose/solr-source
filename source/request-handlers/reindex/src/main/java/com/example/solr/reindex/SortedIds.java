@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 
 final class SortedIds {
@@ -15,18 +17,29 @@ final class SortedIds {
   private SortedIds() {}
 
   static Iterator<IdVersion> paged(Function<Optional<String>, IdPages.Page> fetch) {
+    return paged(fetch, Runnable::run);
+  }
+
+  static Iterator<IdVersion> paged(
+      Function<Optional<String>, IdPages.Page> fetch, Executor prefetcher) {
     return new Iterator<>() {
       private Iterator<IdVersion> page = List.<IdVersion>of().iterator();
-      private Optional<String> cursor = Optional.empty();
-      private boolean exhausted;
+      private CompletableFuture<IdPages.Page> pending =
+          CompletableFuture.supplyAsync(() -> fetch.apply(Optional.empty()), prefetcher);
 
       @Override
       public boolean hasNext() {
-        while (!page.hasNext() && !exhausted) {
-          IdPages.Page next = fetch.apply(cursor);
-          page = next.ids().iterator();
-          cursor = next.next();
-          exhausted = cursor.isEmpty();
+        while (!page.hasNext() && pending != null) {
+          IdPages.Page current = Rpc.join(pending);
+          pending =
+              current
+                  .next()
+                  .map(
+                      cursor ->
+                          CompletableFuture.supplyAsync(
+                              () -> fetch.apply(Optional.of(cursor)), prefetcher))
+                  .orElse(null);
+          page = current.ids().iterator();
         }
         return page.hasNext();
       }

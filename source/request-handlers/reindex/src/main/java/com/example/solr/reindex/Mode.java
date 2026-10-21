@@ -17,7 +17,7 @@ enum Mode {
             () ->
                 new SolrException(
                     ErrorCode.BAD_REQUEST,
-                    "Unknown mode '" + value + "', expected one of " + Arrays.toString(values())));
+                    "Unknown mode '" + value + "', expected reprocess or mirror"));
   }
 
   String wireName() {

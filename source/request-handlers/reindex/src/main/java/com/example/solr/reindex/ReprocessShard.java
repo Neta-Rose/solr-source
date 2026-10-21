@@ -6,6 +6,7 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -16,23 +17,23 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import org.apache.lucene.index.Term;
 import org.apache.solr.common.SolrInputDocument;
-import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.ExecutorUtil;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.common.util.SolrNamedThreadFactory;
 import org.apache.solr.core.SolrCore;
+import org.apache.solr.schema.IndexSchema;
 import org.apache.solr.search.SolrIndexSearcher;
 import org.apache.solr.util.RefCounted;
 
 final class ReprocessShard {
 
-  private static final int ID_PAGE = 10_000;
+  private static final int ID_PAGE = 50_000;
   private static final int SAMPLE = 20;
   private static final int MAX_RECHECK = 100_000;
 
@@ -42,6 +43,7 @@ final class ReprocessShard {
   private final Executor io;
   private final Cancellation cancellation;
   private final Progress progress;
+  private final SourceSnapshots snapshots;
   private final CasWriter writer;
 
   ReprocessShard(
@@ -50,54 +52,57 @@ final class ReprocessShard {
       Rpc source,
       Executor io,
       Cancellation cancellation,
-      Progress progress) {
+      Progress progress,
+      SourceSnapshots snapshots) {
     this.core = core;
     this.spec = spec;
     this.source = source;
     this.io = io;
     this.cancellation = cancellation;
     this.progress = progress;
-    this.writer = new CasWriter(core, spec.request().chain());
+    this.snapshots = snapshots;
+    this.writer = new CasWriter(core, spec.request().chain(), spec.request().skipFields());
   }
 
   Map<String, Object> run() throws IOException {
     return switch (spec.phase()) {
-      case MARK -> Map.of("mark", writer.mark());
-      case COPY -> stream(spec.before(), spec.marks().copy(), spec::scope);
-      case CATCH_UP ->
-          stream(
-              spec.after(),
-              spec.marks().converge(),
-              part ->
-                  spec.scope(part)
-                      .withFilter(
-                          CommonParams.VERSION_FIELD
-                              + ":{"
-                              + spec.before().get(part.slice()).maxVersion()
-                              + " TO *]"));
-      case SWEEP -> sweep();
+      case MARK -> mark();
+      case COPY -> copy();
+      case CONVERGE -> converge();
       case VERIFY -> verify();
       case DIFF -> diff();
       default -> throw new IllegalArgumentException("Not a reprocess phase: " + spec.phase());
     };
   }
 
-  private Map<String, Object> stream(
-      Map<String, SnapshotRef> snapshots, long mark, Function<Plan.SourcePart, ScopeSpec> scopes) {
+  private Map<String, Object> mark() throws IOException {
+    long mark = writer.mark();
+    writer.commitLocally();
+    SourceSnapshot baseline = snapshots.pin(core, spec.request().lease());
+    return Map.of("mark", mark, "baseline", baseline.id());
+  }
+
+  private Map<String, Object> copy() {
+    Predicate<String> existedAtMark = existedAtBaseline();
+    long mark = spec.marks().copy();
     int threads = spec.request().threads();
     ExecutorService writers =
         ExecutorUtil.newMDCAwareFixedThreadPool(
             threads, new SolrNamedThreadFactory("reindex-write"));
     try {
-      List<Pipeline.Source<List<SolrInputDocument>>> pages =
+      List<Pipeline.Source<List<StoredDocuments.Versioned>>> pages =
           spec.parts().stream()
-              .flatMap(part -> pagers(snapshots.get(part.slice()), scopes.apply(part)))
+              .flatMap(part -> pagers(spec.before().get(part.slice()), spec.scope(part)))
               .toList();
       Rpc.join(
           Pipeline.run(
               pages,
               threads,
-              documents -> progress.record(writer.upsert(documents, mark)),
+              page ->
+                  progress.record(
+                      spec.inPlace()
+                          ? writer.upsertExact(page)
+                          : writer.upsertSince(documents(page), mark, existedAtMark)),
               io,
               writers,
               cancellation));
@@ -107,88 +112,62 @@ final class ReprocessShard {
     return progress.toMap();
   }
 
-  private Stream<Pipeline.Source<List<SolrInputDocument>>> pagers(
-      SnapshotRef snapshot, ScopeSpec scope) {
-    NamedList<Object> response =
-        source.callSync(
-            snapshot.core(),
-            Command.SOURCE_SCOPE,
-            scope
-                .writeTo(params(snapshot))
-                .add(Wire.SLICES, Integer.toString(spec.request().slices())));
-    @SuppressWarnings("unchecked")
-    List<List<Number>> slices = (List<List<Number>>) response.get(Wire.SLICES);
-    return slices.stream()
-        .map(range -> pager(snapshot, scope, range.get(0).intValue(), range.get(1).intValue()));
-  }
-
-  private Pipeline.Source<List<SolrInputDocument>> pager(
-      SnapshotRef snapshot, ScopeSpec scope, int from, int to) {
-    int[] cursor = {from};
-    return () -> {
-      if (cursor[0] < 0) {
-        return Optional.empty();
-      }
-      ModifiableSolrParams params = scope.writeTo(params(snapshot));
-      params.set(Wire.FROM, from);
-      params.set(Wire.TO, to);
-      params.set(Wire.CURSOR, cursor[0]);
-      params.set(Wire.MAX, spec.request().batchSize());
-      NamedList<Object> page = source.callSync(snapshot.core(), Command.SOURCE_DOCS, params);
-      cursor[0] = ((Number) page.get(Wire.NEXT)).intValue();
-      @SuppressWarnings("unchecked")
-      List<SolrInputDocument> documents = (List<SolrInputDocument>) page.get(Wire.DOCS);
-      progress.fetched.add(documents.size());
-      return Optional.of(documents);
-    };
-  }
-
-  private Map<String, Object> sweep() throws IOException {
+  private Map<String, Object> converge() throws IOException {
     Reconcile.Marks marks = spec.marks();
-    Batch<IdVersion> deletes =
-        new Batch<>(
-            spec.request().batchSize(),
-            batch -> progress.recordDeletes(writer.delete(batch, v -> !marks.liveOnTarget(v))));
-    Batch<String> fills = new Batch<>(spec.request().batchSize(), this::fill);
+    Predicate<String> existedAtMark = existedAtBaseline();
+    Batch<String> refreshes =
+        new Batch<>(spec.request().batchSize(), ids -> upsertFromAfter(ids, existedAtMark));
+    Batch<IdVersion> gone =
+        new Batch<>(spec.request().batchSize(), batch -> settleGone(batch, existedAtMark));
     try (TargetIds target = new TargetIds(core, targetScope())) {
-      Reconcile.join(target.iterator(), ids(spec.before()), ids(spec.after()))
+      Reconcile.join(target.iterator(io), ids(spec.before()), ids(spec.after()))
           .forEach(
               row -> {
                 cancellation.throwIfCancelled();
                 progress.compared.increment();
-                if (marks.shouldDelete(row)) {
-                  deletes.add(new IdVersion(row.id(), row.target().orElseThrow()));
-                } else if (marks.missing(row)) {
-                  fills.add(row.id());
+                if (marks.refresh(row) || (marks.missing(row) && !deletedLive(row.id()))) {
+                  refreshes.add(row.id());
+                } else if (marks.goneAtSource(row)) {
+                  gone.add(new IdVersion(row.id(), row.target().orElseThrow()));
                 }
               });
     }
-    deletes.flush();
-    fills.flush();
+    refreshes.flush();
+    gone.flush();
     return progress.toMap();
   }
 
-  private void fill(List<String> ids) {
-    List<String> candidates = ids.stream().filter(id -> !deletedLive(id)).toList();
-    Set<String> present = existing(candidates, spec.after());
-    List<String> wanted = candidates.stream().filter(present::contains).toList();
-    if (wanted.isEmpty()) {
-      return;
+  private void upsertFromAfter(List<String> ids, Predicate<String> existedAtMark)
+      throws IOException {
+    List<SolrInputDocument> found = fetch(ids, spec.after());
+    progress.fetched.add(found.size());
+    progress.record(writer.upsertSince(found, spec.marks().converge(), existedAtMark));
+  }
+
+  private void settleGone(List<IdVersion> candidates, Predicate<String> existedAtMark)
+      throws IOException {
+    List<SolrInputDocument> stillThere =
+        fetch(candidates.stream().map(IdVersion::id).toList(), spec.after());
+    String key = core.getLatestSchema().getUniqueKeyField().getName();
+    Set<String> refreshed = new HashSet<>();
+    stillThere.forEach(doc -> refreshed.add(doc.getFieldValue(key).toString()));
+    if (!stillThere.isEmpty()) {
+      progress.record(writer.upsertSince(stillThere, spec.marks().converge(), existedAtMark));
     }
-    List<SolrInputDocument> documents = fetch(wanted, spec.after());
-    progress.fetched.add(documents.size());
-    try {
-      progress.record(writer.upsert(documents, spec.marks().converge()));
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    }
+    List<IdVersion> remaining =
+        candidates.stream().filter(entry -> !refreshed.contains(entry.id())).toList();
+    Set<String> alive = existing(remaining.stream().map(IdVersion::id).toList(), spec.after());
+    progress.recordDeletes(
+        writer.delete(
+            remaining.stream().filter(entry -> !alive.contains(entry.id())).toList(),
+            version -> !spec.marks().liveOnTarget(version)));
   }
 
   private Map<String, Object> verify() throws IOException {
     Reconcile.Marks marks = spec.marks();
     return findings(
         ids(spec.after()),
-        marks::shouldDelete,
+        marks::goneAtSource,
         row -> marks.missing(row) && !deletedLive(row.id()),
         spec.after());
   }
@@ -207,7 +186,7 @@ final class ReprocessShard {
     List<String> suspects = new ArrayList<>();
     Findings missing = new Findings();
     Findings extra = new Findings();
-    Batch<String> candidates =
+    Batch<String> missingCandidates =
         new Batch<>(
             ID_PAGE,
             batch ->
@@ -220,20 +199,28 @@ final class ReprocessShard {
                             missing.add(id);
                           }
                         }));
+    Batch<String> extraCandidates =
+        new Batch<>(
+            ID_PAGE,
+            batch -> {
+              Set<String> alive = existing(batch, authority);
+              batch.stream().filter(id -> !alive.contains(id)).forEach(extra::add);
+            });
     try (TargetIds target = new TargetIds(core, targetScope())) {
-      Reconcile.join(target.iterator(), ids(spec.before()), after)
+      Reconcile.join(target.iterator(io), ids(spec.before()), after)
           .forEach(
               row -> {
                 cancellation.throwIfCancelled();
                 progress.compared.increment();
                 if (extraRow.test(row)) {
-                  extra.add(row.id());
+                  extraCandidates.add(row.id());
                 } else if (missingRow.test(row)) {
-                  candidates.add(row.id());
+                  missingCandidates.add(row.id());
                 }
               });
     }
-    candidates.flush();
+    missingCandidates.flush();
+    extraCandidates.flush();
     missing.addAll(stillMissing(suspects, authority));
     Map<String, Object> result = new LinkedHashMap<>(progress.toMap());
     result.put("missing", missing.count);
@@ -261,17 +248,25 @@ final class ReprocessShard {
     return absent.stream().filter(present::contains).toList();
   }
 
-  private static void sleep(Duration duration) {
-    try {
-      Thread.sleep(duration);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new CancellationException("Interrupted");
+  private Predicate<String> existedAtBaseline() {
+    if (spec.baseline().isEmpty()) {
+      return id -> false;
     }
-  }
-
-  private ScopeSpec targetScope() {
-    return spec.request().scope(Optional.empty(), Optional.empty());
+    String baseline = spec.baseline().get();
+    IndexSchema schema = core.getLatestSchema();
+    String key = schema.getUniqueKeyField().getName();
+    return id -> {
+      try {
+        return snapshots.use(
+            baseline,
+            core,
+            snapshot ->
+                snapshot.searcher().getFirstMatch(new Term(key, schema.indexableUniqueKey(id)))
+                    >= 0);
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    };
   }
 
   private boolean deletedLive(String id) {
@@ -281,17 +276,67 @@ final class ReprocessShard {
         .isPresent();
   }
 
-  private Iterator<IdVersion> ids(Map<String, SnapshotRef> snapshots) {
-    if (snapshots.isEmpty()) {
+  private ScopeSpec targetScope() {
+    return spec.request().scope(Optional.empty(), Optional.empty());
+  }
+
+  private Stream<Pipeline.Source<List<StoredDocuments.Versioned>>> pagers(
+      SnapshotRef snapshot, ScopeSpec scope) {
+    ModifiableSolrParams params = scope.writeTo(params(snapshot));
+    params.set(Wire.SLICES, spec.request().slices());
+    NamedList<Object> response = source.callSync(snapshot.core(), Command.SOURCE_SCOPE, params);
+    progress.expected.add(((Number) response.get(Wire.COUNT)).longValue());
+    @SuppressWarnings("unchecked")
+    List<List<Number>> slices = (List<List<Number>>) response.get(Wire.SLICES);
+    return slices.stream()
+        .map(range -> pager(snapshot, scope, range.get(0).intValue(), range.get(1).intValue()));
+  }
+
+  private Pipeline.Source<List<StoredDocuments.Versioned>> pager(
+      SnapshotRef snapshot, ScopeSpec scope, int from, int to) {
+    int[] cursor = {from};
+    return () -> {
+      if (cursor[0] < 0) {
+        return Optional.empty();
+      }
+      ModifiableSolrParams params = scope.writeTo(params(snapshot));
+      params.set(Wire.FROM, from);
+      params.set(Wire.TO, to);
+      params.set(Wire.CURSOR, cursor[0]);
+      params.set(Wire.MAX, spec.request().batchSize());
+      NamedList<Object> page = source.callSync(snapshot.core(), Command.SOURCE_DOCS, params);
+      cursor[0] = ((Number) page.get(Wire.NEXT)).intValue();
+      List<StoredDocuments.Versioned> documents = versioned(page);
+      progress.fetched.add(documents.size());
+      return Optional.of(documents);
+    };
+  }
+
+  private static List<StoredDocuments.Versioned> versioned(NamedList<Object> page) {
+    @SuppressWarnings("unchecked")
+    List<SolrInputDocument> documents = (List<SolrInputDocument>) page.get(Wire.DOCS);
+    @SuppressWarnings("unchecked")
+    List<Long> versions = (List<Long>) page.get(Wire.VERSIONS);
+    return IntStream.range(0, documents.size())
+        .mapToObj(i -> new StoredDocuments.Versioned(documents.get(i), versions.get(i)))
+        .toList();
+  }
+
+  private static List<SolrInputDocument> documents(List<StoredDocuments.Versioned> page) {
+    return page.stream().map(StoredDocuments.Versioned::document).toList();
+  }
+
+  private Iterator<IdVersion> ids(Map<String, SnapshotRef> snapshotsBySlice) {
+    if (snapshotsBySlice.isEmpty()) {
       return List.<IdVersion>of().iterator();
     }
     return SortedIds.merge(
         spec.parts().stream()
             .map(
                 part -> {
-                  SnapshotRef snapshot = snapshots.get(part.slice());
+                  SnapshotRef snapshot = snapshotsBySlice.get(part.slice());
                   ScopeSpec scope = spec.scope(part);
-                  return SortedIds.paged(cursor -> remoteIds(snapshot, scope, cursor));
+                  return SortedIds.paged(cursor -> remoteIds(snapshot, scope, cursor), io);
                 })
             .toList());
   }
@@ -309,12 +354,12 @@ final class ReprocessShard {
     return new IdPages.Page(page, Optional.ofNullable((String) response.get(Wire.NEXT)));
   }
 
-  private Set<String> existing(Collection<String> ids, Map<String, SnapshotRef> snapshots) {
+  private Set<String> existing(Collection<String> ids, Map<String, SnapshotRef> authority) {
     if (ids.isEmpty()) {
       return Set.of();
     }
     Set<String> found = new HashSet<>();
-    snapshots.values().stream()
+    relevant(authority).stream()
         .map(SnapshotRef::core)
         .distinct()
         .map(
@@ -333,9 +378,12 @@ final class ReprocessShard {
     return found;
   }
 
-  private List<SolrInputDocument> fetch(List<String> ids, Map<String, SnapshotRef> snapshots) {
+  private List<SolrInputDocument> fetch(List<String> ids, Map<String, SnapshotRef> authority) {
+    if (ids.isEmpty()) {
+      return List.of();
+    }
     List<SolrInputDocument> documents = new ArrayList<>();
-    snapshots.values().stream()
+    relevant(authority).stream()
         .map(
             snapshot -> {
               ModifiableSolrParams params = params(snapshot);
@@ -343,14 +391,12 @@ final class ReprocessShard {
               return source.call(snapshot.core(), Command.SOURCE_FETCH, params);
             })
         .toList()
-        .forEach(
-            future -> {
-              @SuppressWarnings("unchecked")
-              List<SolrInputDocument> found =
-                  (List<SolrInputDocument>) Rpc.join(future).get(Wire.DOCS);
-              documents.addAll(found);
-            });
+        .forEach(future -> documents.addAll(documents(versioned(Rpc.join(future)))));
     return documents;
+  }
+
+  private List<SnapshotRef> relevant(Map<String, SnapshotRef> bySlice) {
+    return spec.parts().stream().map(part -> bySlice.get(part.slice())).distinct().toList();
   }
 
   private static ModifiableSolrParams params(SnapshotRef snapshot) {
@@ -359,21 +405,31 @@ final class ReprocessShard {
     return params;
   }
 
+  private static void sleep(Duration duration) {
+    try {
+      Thread.sleep(duration);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new CancellationException("Interrupted");
+    }
+  }
+
   private static final class TargetIds implements Closeable {
     private final RefCounted<SolrIndexSearcher> searcher;
     private final Scope scope;
 
-    TargetIds(SolrCore core, ScopeSpec spec) throws IOException {
+    TargetIds(SolrCore core, ScopeSpec spec) {
       this.searcher = core.getSearcher();
-      try (CoreRequest parser = new CoreRequest(core, spec.asQueryParams())) {
-        this.scope = Scope.compute(searcher.get(), spec, parser);
-      } catch (IOException | RuntimeException e) {
+      try (CoreRequest parser = new CoreRequest(core, spec.asQueryParams(), searcher.get())) {
+        this.scope =
+            parser.call(() -> Scope.compute(searcher.get(), spec, parser, new HashMap<>()));
+      } catch (RuntimeException e) {
         searcher.decref();
         throw e;
       }
     }
 
-    Iterator<IdVersion> iterator() {
+    Iterator<IdVersion> iterator(Executor prefetcher) {
       return SortedIds.paged(
           cursor -> {
             try {
@@ -381,7 +437,8 @@ final class ReprocessShard {
             } catch (IOException e) {
               throw new UncheckedIOException(e);
             }
-          });
+          },
+          prefetcher);
     }
 
     @Override
@@ -392,19 +449,12 @@ final class ReprocessShard {
 
   private static final class Batch<T> {
     private final int size;
-    private final Consumer<List<T>> flusher;
+    private final IoConsumer<List<T>> flusher;
     private List<T> items = new ArrayList<>();
 
     Batch(int size, IoConsumer<List<T>> flusher) {
       this.size = size;
-      this.flusher =
-          items -> {
-            try {
-              flusher.accept(items);
-            } catch (IOException e) {
-              throw new UncheckedIOException(e);
-            }
-          };
+      this.flusher = flusher;
     }
 
     void add(T item) {
@@ -418,7 +468,11 @@ final class ReprocessShard {
       if (!items.isEmpty()) {
         List<T> full = items;
         items = new ArrayList<>();
-        flusher.accept(full);
+        try {
+          flusher.accept(full);
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
       }
     }
   }

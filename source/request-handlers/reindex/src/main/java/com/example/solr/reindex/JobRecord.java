@@ -7,6 +7,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 final class JobRecord {
 
+  static final String READ_ONLY_HELD = "readOnlyHeld";
+
   enum State {
     RUNNING,
     SUCCEEDED,
@@ -24,6 +26,7 @@ final class JobRecord {
   private volatile String phase = "planning";
   private volatile Map<String, Object> result = Map.of();
   private volatile String error;
+  private volatile boolean readOnlyHeld;
 
   JobRecord(String id, String collection, String node, ReindexRequest request) {
     this.id = id;
@@ -49,6 +52,10 @@ final class JobRecord {
     shards.clear();
   }
 
+  void holdReadOnly(boolean held) {
+    this.readOnlyHeld = held;
+  }
+
   void shard(String shard, Map<String, Object> progress) {
     shards.put(shard, progress);
   }
@@ -71,6 +78,7 @@ final class JobRecord {
     map.put("request", request.toMap());
     map.put("shards", new LinkedHashMap<>(shards));
     map.put(Wire.RESULT, result);
+    map.put(READ_ONLY_HELD, readOnlyHeld);
     if (error != null) {
       map.put(Wire.ERROR, error);
     }

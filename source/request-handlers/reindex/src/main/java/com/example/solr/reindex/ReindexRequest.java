@@ -26,9 +26,13 @@ record ReindexRequest(
     int slices,
     int batchSize,
     Duration settle,
-    Duration lease) {
+    Duration lease,
+    List<String> skipFields,
+    boolean allowLossy,
+    long now) {
 
   static final String MODE = "mode";
+  static final String SOURCE = "source";
   static final String SOURCE_ZK_HOST = "source.zkHost";
   static final String SOURCE_COLLECTION = "source.collection";
   static final String SOURCE_USER = "source.user";
@@ -42,33 +46,49 @@ record ReindexRequest(
   static final String BATCH_SIZE = "batchSize";
   static final String SETTLE = "settleSeconds";
   static final String LEASE = "leaseSeconds";
+  static final String SKIP_FIELDS = "skipFields";
+  static final String ALLOW_LOSSY = "allowLossy";
+  static final String NOW = "now";
 
-  private static final int MAX_THREADS = 1024;
-  private static final int MAX_BATCH = 100_000;
+  private static final int MAX_THREADS = 256;
+  private static final int MAX_BATCH = 10_000;
+  private static final Duration MAX_SETTLE = Duration.ofMinutes(10);
+  private static final Duration MIN_LEASE = Duration.ofSeconds(30);
+  private static final Duration MAX_LEASE = Duration.ofHours(6);
 
   ReindexRequest {
     Objects.requireNonNull(mode);
     Objects.requireNonNull(source);
     filters = List.copyOf(filters);
+    skipFields = List.copyOf(skipFields);
+    skipFields.forEach(field -> Names.requireToken(field, "skipped field"));
     require(
         threads > 0 && threads <= MAX_THREADS, THREADS + " must be in [1, " + MAX_THREADS + "]");
     require(slices > 0 && slices <= MAX_THREADS, SLICES + " must be in [1, " + MAX_THREADS + "]");
     require(
         batchSize > 0 && batchSize <= MAX_BATCH, BATCH_SIZE + " must be in [1, " + MAX_BATCH + "]");
-    require(!settle.isNegative(), SETTLE + " must not be negative");
-    require(lease.toSeconds() >= 30, LEASE + " must be at least 30");
+    require(
+        !settle.isNegative() && settle.compareTo(MAX_SETTLE) <= 0,
+        SETTLE + " must be in [0, " + MAX_SETTLE.toSeconds() + "]");
+    require(
+        lease.compareTo(MIN_LEASE) >= 0 && lease.compareTo(MAX_LEASE) <= 0,
+        LEASE + " must be in [" + MIN_LEASE.toSeconds() + ", " + MAX_LEASE.toSeconds() + "]");
     require(
         mode != Mode.MIRROR || !dryRun, "dryRun compares documents and applies to reprocess only");
   }
 
-  static ReindexRequest parse(SolrParams params, String handlerPath, String targetCollection) {
-    int threads = params.getInt(THREADS, Runtime.getRuntime().availableProcessors());
+  static ReindexRequest parse(
+      SolrParams params, String handlerPath, String targetCollection, SourceRegistry sources) {
+    require(
+        params.get(SOURCE_USER) == null && params.get(SOURCE_PASSWORD) == null,
+        "Source credentials belong in the handler configuration of a named source");
+    int threads =
+        params.getInt(THREADS, Math.min(MAX_THREADS, Runtime.getRuntime().availableProcessors()));
     SourceSpec source =
-        new SourceSpec(
+        sources.resolve(
+            Optional.ofNullable(params.get(SOURCE)).filter(s -> !s.isBlank()),
             Optional.ofNullable(params.get(SOURCE_ZK_HOST)).filter(s -> !s.isBlank()),
             Optional.ofNullable(params.get(SOURCE_COLLECTION)).orElse(targetCollection),
-            Optional.ofNullable(params.get(SOURCE_USER)),
-            Optional.ofNullable(params.get(SOURCE_PASSWORD)),
             params.get(SOURCE_HANDLER, handlerPath));
     ReindexRequest request =
         new ReindexRequest(
@@ -84,27 +104,37 @@ record ReindexRequest(
             params.getBool(COMMIT_SOURCE, true),
             threads,
             params.getInt(SLICES, threads),
-            params.getInt(BATCH_SIZE, 1000),
+            params.getInt(BATCH_SIZE, 500),
             Duration.ofSeconds(params.getLong(SETTLE, 5)),
-            Duration.ofSeconds(params.getLong(LEASE, 600)));
+            Duration.ofSeconds(params.getLong(LEASE, 600)),
+            Optional.ofNullable(params.getParams(SKIP_FIELDS)).stream()
+                .flatMap(Arrays::stream)
+                .flatMap(value -> Arrays.stream(value.split(",")))
+                .map(String::trim)
+                .filter(value -> !value.isEmpty())
+                .toList(),
+            params.getBool(ALLOW_LOSSY, false),
+            System.currentTimeMillis());
     require(
         !(request.inPlace(targetCollection) && request.mode == Mode.MIRROR),
         "mirror needs a source other than the target collection");
+    require(
+        !(request.inPlace(targetCollection) && request.clean),
+        "clean does not apply when a collection is reprocessed in place");
     return request;
   }
 
-  static ReindexRequest fromMap(Map<String, Object> map, SolrParams localDefaults) {
+  static ReindexRequest fromMap(Map<String, Object> map, SourceRegistry sources) {
     @SuppressWarnings("unchecked")
     Map<String, Object> source = (Map<String, Object>) map.get("source");
     @SuppressWarnings("unchecked")
     List<String> filters = (List<String>) map.getOrDefault("filters", List.of());
     return new ReindexRequest(
         Mode.parse((String) map.get(MODE)),
-        new SourceSpec(
+        sources.resolve(
+            Optional.ofNullable((String) source.get("name")),
             Optional.ofNullable((String) source.get("zkHost")),
             (String) source.get("collection"),
-            Optional.ofNullable((String) source.get("user")),
-            Optional.ofNullable(localDefaults.get(SOURCE_PASSWORD)),
             (String) source.get("handler")),
         (String) map.get("query"),
         filters,
@@ -116,7 +146,10 @@ record ReindexRequest(
         number(map, SLICES).intValue(),
         number(map, BATCH_SIZE).intValue(),
         Duration.ofSeconds(number(map, SETTLE).longValue()),
-        Duration.ofSeconds(number(map, LEASE).longValue()));
+        Duration.ofSeconds(number(map, LEASE).longValue()),
+        strings(map, SKIP_FIELDS),
+        (Boolean) map.get(ALLOW_LOSSY),
+        number(map, NOW).longValue());
   }
 
   Map<String, Object> toMap() {
@@ -134,6 +167,9 @@ record ReindexRequest(
     map.put(BATCH_SIZE, batchSize);
     map.put(SETTLE, settle.toSeconds());
     map.put(LEASE, lease.toSeconds());
+    map.put(SKIP_FIELDS, skipFields);
+    map.put(ALLOW_LOSSY, allowLossy);
+    map.put(NOW, now);
     return map;
   }
 
@@ -142,7 +178,32 @@ record ReindexRequest(
   }
 
   ScopeSpec scope(Optional<String> range, Optional<String> routeField) {
-    return new ScopeSpec(query, filters, range, routeField);
+    return new ScopeSpec(query, filters, range, routeField, now);
+  }
+
+  ReindexRequest withSource(SourceSpec replacement) {
+    return new ReindexRequest(
+        mode,
+        replacement,
+        query,
+        filters,
+        chain,
+        clean,
+        dryRun,
+        commitSource,
+        threads,
+        slices,
+        batchSize,
+        settle,
+        lease,
+        skipFields,
+        allowLossy,
+        now);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<String> strings(Map<String, Object> map, String key) {
+    return (List<String>) map.getOrDefault(key, List.of());
   }
 
   private static Number number(Map<String, Object> map, String key) {

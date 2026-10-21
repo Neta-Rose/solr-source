@@ -10,6 +10,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.solr.client.solrj.impl.ZkClientClusterStateProvider;
@@ -28,8 +29,7 @@ final class NodeServices implements Closeable {
   private static final String KEY = NodeServices.class.getName();
 
   private final CoreContainer container;
-  private final ExecutorService io =
-      Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("reindex-io-", 0).factory());
+  private final ExecutorService io = Executors.newThreadPerTaskExecutor(serverThreads());
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor(
           new SolrNamedThreadFactory("reindex-housekeeping"));
@@ -41,7 +41,7 @@ final class NodeServices implements Closeable {
 
   private NodeServices(CoreContainer container) {
     this.container = container;
-    this.tasks = new TargetTasks(container, io);
+    this.tasks = new TargetTasks(container, io, snapshots);
     this.housekeeping =
         List.of(
             scheduler.scheduleWithFixedDelay(guard(snapshots::expire), 30, 30, TimeUnit.SECONDS),
@@ -97,6 +97,7 @@ final class NodeServices implements Closeable {
             .name("reindex-job-" + job)
             .unstarted(
                 () -> {
+                  ExecutorUtil.setServerThreadFlag(true);
                   try {
                     work.run();
                   } finally {
@@ -126,6 +127,16 @@ final class NodeServices implements Closeable {
     return remotes.computeIfAbsent(spec.connectionKey(), key -> RemoteSource.open(key, io));
   }
 
+  private static ThreadFactory serverThreads() {
+    ThreadFactory virtual = Thread.ofVirtual().name("reindex-io-", 0).factory();
+    return task ->
+        virtual.newThread(
+            () -> {
+              ExecutorUtil.setServerThreadFlag(true);
+              task.run();
+            });
+  }
+
   private static Runnable guard(Runnable task) {
     return () -> {
       try {
@@ -142,13 +153,26 @@ final class NodeServices implements Closeable {
     static RemoteSource open(SourceSpec spec, ExecutorService io) {
       ZkClientClusterStateProvider provider =
           new ZkClientClusterStateProvider(spec.zkServers(), spec.zkChroot().orElse(null));
-      provider.connect();
-      HttpJettySolrClient.Builder builder = new HttpJettySolrClient.Builder();
-      spec.credentials()
-          .ifPresent(
-              credentials ->
-                  builder.withBasicAuthCredentials(credentials.user(), credentials.password()));
-      return new RemoteSource(provider, builder.build(), io);
+      try {
+        provider.connect();
+        HttpJettySolrClient.Builder builder =
+            new HttpJettySolrClient.Builder()
+                .withConnectionTimeout(15, TimeUnit.SECONDS)
+                .withIdleTimeout(5, TimeUnit.MINUTES)
+                .withRequestTimeout(10, TimeUnit.MINUTES);
+        spec.credentials()
+            .ifPresent(
+                credentials ->
+                    builder.withBasicAuthCredentials(credentials.user(), credentials.password()));
+        return new RemoteSource(provider, builder.build(), io);
+      } catch (RuntimeException e) {
+        try {
+          provider.close();
+        } catch (IOException suppressed) {
+          e.addSuppressed(suppressed);
+        }
+        throw e;
+      }
     }
 
     ClusterState clusterState() {

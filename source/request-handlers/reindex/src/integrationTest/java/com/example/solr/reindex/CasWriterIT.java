@@ -23,9 +23,10 @@ class CasWriterIT {
         solr.inRequest(
             new ModifiableSolrParams(),
             request -> {
-              CasWriter writer = new CasWriter(request.getCore(), Optional.empty());
+              CasWriter writer = new CasWriter(request.getCore(), Optional.empty(), List.of());
               long mark = writer.mark();
-              return writer.upsert(List.of(doc("cas-1", "copied"), doc("cas-2", "copied")), mark);
+              return writer.upsertSince(
+                  List.of(doc("cas-1", "copied"), doc("cas-2", "copied")), mark, id -> false);
             });
     solr.client().commit(solr.collection());
 
@@ -40,15 +41,15 @@ class CasWriterIT {
     long mark =
         solr.inRequest(
             new ModifiableSolrParams(),
-            request -> new CasWriter(request.getCore(), Optional.empty()).mark());
+            request -> new CasWriter(request.getCore(), Optional.empty(), List.of()).mark());
     solr.index(List.of(doc("cas-3", "live")));
 
     CasWriter.Outcome outcome =
         solr.inRequest(
             new ModifiableSolrParams(),
             request ->
-                new CasWriter(request.getCore(), Optional.empty())
-                    .upsert(List.of(doc("cas-3", "copied")), mark));
+                new CasWriter(request.getCore(), Optional.empty(), List.of())
+                    .upsertSince(List.of(doc("cas-3", "copied")), mark, id -> false));
     solr.client().commit(solr.collection());
 
     assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
@@ -61,7 +62,7 @@ class CasWriterIT {
     long mark =
         solr.inRequest(
             new ModifiableSolrParams(),
-            request -> new CasWriter(request.getCore(), Optional.empty()).mark());
+            request -> new CasWriter(request.getCore(), Optional.empty(), List.of()).mark());
     solr.client().deleteById(solr.collection(), "cas-4");
     solr.client().commit(solr.collection());
 
@@ -69,8 +70,8 @@ class CasWriterIT {
         solr.inRequest(
             new ModifiableSolrParams(),
             request ->
-                new CasWriter(request.getCore(), Optional.empty())
-                    .upsert(List.of(doc("cas-4", "copied")), mark));
+                new CasWriter(request.getCore(), Optional.empty(), List.of())
+                    .upsertSince(List.of(doc("cas-4", "copied")), mark, id -> id.equals("cas-4")));
     solr.client().commit(solr.collection());
 
     assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
@@ -84,7 +85,7 @@ class CasWriterIT {
         solr.inRequest(
             new ModifiableSolrParams(),
             request -> {
-              CasWriter writer = new CasWriter(request.getCore(), Optional.empty());
+              CasWriter writer = new CasWriter(request.getCore(), Optional.empty(), List.of());
               long current5 = writer.currentVersion("cas-5").orElseThrow();
               long current6 = writer.currentVersion("cas-6").orElseThrow();
               return writer.delete(
@@ -103,13 +104,77 @@ class CasWriterIT {
     solr.inRequest(
         new ModifiableSolrParams(),
         request -> {
-          CasWriter writer = new CasWriter(request.getCore(), Optional.of("enrich"));
-          return writer.upsert(List.of(doc("cas-7", "Enriched")), writer.mark());
+          CasWriter writer = new CasWriter(request.getCore(), Optional.of("enrich"), List.of());
+          return writer.upsertSince(List.of(doc("cas-7", "Enriched")), writer.mark(), id -> false);
         });
     solr.client().commit(solr.collection());
 
     SolrDocument stored = solr.client().getById(solr.collection(), "cas-7");
     assertThat(stored.getFieldValue("title_copy_s")).isEqualTo("Enriched");
+  }
+
+  @Test
+  void neverResurrectsADocumentDeletedAfterTheMarkEvenOnceItsTombstoneIsGone() throws Exception {
+    long mark =
+        solr.inRequest(
+            new ModifiableSolrParams(),
+            request -> new CasWriter(request.getCore(), Optional.empty(), List.of()).mark());
+    CasWriter.Outcome outcome =
+        solr.inRequest(
+            new ModifiableSolrParams(),
+            request ->
+                new CasWriter(request.getCore(), Optional.empty(), List.of())
+                    .upsertSince(List.of(doc("cas-8", "copied")), mark, id -> true));
+    solr.client().commit(solr.collection());
+
+    assertThat(outcome).isEqualTo(new CasWriter.Outcome(0, 1));
+    assertThat(exists("cas-8")).isFalse();
+  }
+
+  @Test
+  void exactUpsertsOnlyReplaceTheSnapshotVersion() throws Exception {
+    solr.index(List.of(doc("cas-9", "snap"), doc("cas-10", "snap")));
+    CasWriter.Outcome outcome =
+        solr.inRequest(
+            new ModifiableSolrParams(),
+            request -> {
+              CasWriter writer = new CasWriter(request.getCore(), Optional.empty(), List.of());
+              long version9 = writer.currentVersion("cas-9").orElseThrow();
+              long version10 = writer.currentVersion("cas-10").orElseThrow();
+              return writer.upsertExact(
+                  List.of(
+                      new StoredDocuments.Versioned(doc("cas-9", "reprocessed"), version9),
+                      new StoredDocuments.Versioned(doc("cas-10", "stale"), version10 - 1)));
+            });
+    solr.client().commit(solr.collection());
+
+    assertThat(outcome).isEqualTo(new CasWriter.Outcome(1, 1));
+    assertThat(title("cas-9")).isEqualTo("reprocessed");
+    assertThat(title("cas-10")).isEqualTo("snap");
+  }
+
+  @Test
+  void dropsSkippedFieldsAndCopyFieldTargetsBeforeTheChainRuns() throws Exception {
+    solr.inRequest(
+        new ModifiableSolrParams(),
+        request -> {
+          CasWriter writer =
+              new CasWriter(request.getCore(), Optional.empty(), List.of("category"));
+          SolrInputDocument document = doc("cas-11", "fresh");
+          document.addField("category", "dropped");
+          document.addField("everything", "stale copy");
+          return writer.upsertSince(List.of(document), writer.mark(), id -> false);
+        });
+    solr.client().commit(solr.collection());
+
+    SolrDocument stored = solr.client().getById(solr.collection(), "cas-11");
+    assertThat(stored.getFieldValue("category")).isNull();
+    assertThat(
+            solr.client()
+                .query(solr.collection(), new ModifiableSolrParams().set("q", "everything:stale"))
+                .getResults()
+                .getNumFound())
+        .isZero();
   }
 
   private static boolean exists(String id) throws Exception {

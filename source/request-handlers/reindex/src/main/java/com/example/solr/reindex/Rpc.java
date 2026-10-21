@@ -1,19 +1,27 @@
 package com.example.solr.reindex;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 import org.apache.solr.client.solrj.SolrRequest;
 import org.apache.solr.client.solrj.SolrServerException;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
+import org.apache.solr.common.SolrException;
+import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 
 final class Rpc {
+
+  private static final int ATTEMPTS = 4;
 
   private final HttpJettySolrClient client;
   private final Executor io;
@@ -30,7 +38,9 @@ final class Rpc {
     ModifiableSolrParams request = new ModifiableSolrParams(params);
     request.set(Wire.COMMAND, command.wireName());
     request.set("distrib", false);
-    return post(target, handler, request);
+    return command.idempotent()
+        ? CompletableFuture.supplyAsync(() -> withRetries(() -> send(target, handler, request)), io)
+        : post(target, handler, request);
   }
 
   NamedList<Object> callSync(CoreRef target, Command command, ModifiableSolrParams params) {
@@ -68,6 +78,40 @@ final class Rpc {
       return future.join();
     } catch (CompletionException e) {
       throw e.getCause() instanceof RuntimeException runtime ? runtime : e;
+    }
+  }
+
+  private static NamedList<Object> withRetries(Supplier<NamedList<Object>> attempt) {
+    for (int failures = 0; ; failures++) {
+      try {
+        return attempt.get();
+      } catch (RuntimeException e) {
+        if (failures + 1 >= ATTEMPTS || !retryable(e)) {
+          throw e;
+        }
+        sleep(Duration.ofMillis((200L << failures) + ThreadLocalRandom.current().nextLong(100)));
+      }
+    }
+  }
+
+  private static boolean retryable(Throwable error) {
+    for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SolrException solr) {
+        return solr.code() >= 500 && solr.code() != ErrorCode.CONFLICT.code;
+      }
+      if (cause instanceof IOException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void sleep(Duration duration) {
+    try {
+      Thread.sleep(duration);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new CancellationException("Interrupted");
     }
   }
 

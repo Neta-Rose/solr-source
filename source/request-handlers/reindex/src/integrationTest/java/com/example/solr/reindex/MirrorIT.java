@@ -1,6 +1,7 @@
 package com.example.solr.reindex;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -45,14 +46,12 @@ class MirrorIT {
   void copiesWholeShardsIntoTheSameLayout() throws Exception {
     String target = "same";
     b.create(target, 3, 2);
-    b.index(target, IntStream.range(0, 40).mapToObj(Corpus::orphan).toList());
 
     Map<String, Object> status = mirror(target);
 
     assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
     long expected = SOURCE_DOCS - 100;
     assertThat(b.count(target, "*:*")).isEqualTo(expected);
-    assertThat(b.count(target, "category:orphan")).isZero();
     Map<String, SolrDocument> copied = b.documents(target, "*:*");
     Map<String, SolrDocument> original = a.documents(SOURCE, "*:*");
     assertThat(copied.keySet()).isEqualTo(original.keySet());
@@ -80,31 +79,48 @@ class MirrorIT {
   }
 
   @Test
-  void refusesADifferentSchemaAndLeavesTheTargetWritable() throws Exception {
-    String target = "mismatch";
-    b.uploadVariant(
-        "variant", "<field name=\"extra\" type=\"string\" indexed=\"true\" stored=\"true\"/>");
-    b.create(target, "variant", 1, 1);
-    b.index(target, IntStream.range(0, 5).mapToObj(Corpus::orphan).toList());
+  void refusesANonEmptyTargetAndLeavesItUntouched() throws Exception {
+    String target = "occupied";
+    b.create(target, 2, 2);
+    b.index(target, IntStream.range(0, 40).mapToObj(Corpus::orphan).toList());
 
     Map<String, Object> status = mirror(target);
 
     assertThat(status.get("state")).isEqualTo("FAILED");
-    assertThat((String) status.get("error")).contains("identical schemas");
-    assertThat(b.count(target, "*:*")).isEqualTo(5);
+    assertThat((String) status.get("error")).contains("empty target");
+    assertThat(b.count(target, "*:*")).isEqualTo(40);
     assertThat(readOnly(target)).isFalse();
   }
 
   @Test
-  void failsCleanlyWhenTheSourceHandlerIsMissing() throws Exception {
+  void refusesADifferentSchemaBeforeStarting() throws Exception {
+    String target = "mismatch";
+    b.uploadVariant(
+        "variant", "<field name=\"extra\" type=\"string\" indexed=\"true\" stored=\"true\"/>");
+    b.create(target, "variant", 1, 1);
+
+    assertThatThrownBy(() -> mirror(target)).hasMessageContaining("identical schemas");
+    assertThat(b.status(target).get("state")).isEqualTo("IDLE");
+    assertThat(readOnly(target)).isFalse();
+  }
+
+  @Test
+  void refusesASourceWithoutTheHandlerBeforeStarting() throws Exception {
     String target = "unreachable";
     b.create(target, 1, 1);
-    b.index(target, IntStream.range(0, 5).mapToObj(Corpus::orphan).toList());
 
-    Map<String, Object> status = mirror(target, "source.handler", "/missing");
+    assertThatThrownBy(() -> mirror(target, "source.handler", "/missing"))
+        .hasMessageContaining("did not answer");
+    assertThat(b.status(target).get("state")).isEqualTo("IDLE");
+    assertThat(readOnly(target)).isFalse();
+  }
 
-    assertThat(status.get("state")).isEqualTo("FAILED");
-    assertThat(b.count(target, "*:*")).isEqualTo(5);
+  @Test
+  void refusesTargetsWithNonNrtReplicas() throws Exception {
+    String target = "tlogs";
+    b.createWithTlogReplicas(target, 1, 2);
+
+    assertThatThrownBy(() -> mirror(target)).hasMessageContaining("NRT");
     assertThat(readOnly(target)).isFalse();
   }
 

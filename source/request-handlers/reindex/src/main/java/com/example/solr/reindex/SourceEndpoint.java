@@ -1,37 +1,41 @@
 package com.example.solr.reindex;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Semaphore;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Version;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
-import org.apache.solr.common.SolrInputDocument;
+import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.SolrParams;
 import org.apache.solr.common.util.Utils;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.response.SolrQueryResponse;
 import org.apache.solr.schema.IndexSchema;
+import org.apache.solr.schema.SchemaField;
 import org.apache.solr.schema.StrField;
 import org.apache.solr.search.SolrIndexSearcher;
 import org.apache.solr.update.UpdateLog;
 
 final class SourceEndpoint {
 
-  private static final int MAX_CHUNK = 64 << 20;
+  static final int PROTOCOL = 2;
+  static final int MAX_PAGE_DOCS = 10_000;
+  static final int MAX_PAGE_IDS = 100_000;
+  static final int MAX_CHUNK = 4 << 20;
+  private static final Duration MIN_LEASE = Duration.ofSeconds(30);
+  private static final Duration MAX_LEASE = Duration.ofHours(6);
 
   private final SourceSnapshots snapshots;
+  private final Semaphore transfers = new Semaphore(32);
 
   SourceEndpoint(SourceSnapshots snapshots) {
     this.snapshots = snapshots;
@@ -40,14 +44,20 @@ final class SourceEndpoint {
   void handle(Command command, SolrCore core, SolrParams params, SolrQueryResponse rsp)
       throws IOException {
     switch (command) {
+      case SOURCE_DESCRIBE -> describe(core).forEach(rsp::add);
       case SOURCE_PIN -> pin(core, params, rsp);
-      case SOURCE_SCOPE -> scope(core, params, rsp);
-      case SOURCE_DOCS -> docs(core, params, rsp);
-      case SOURCE_IDS -> ids(core, params, rsp);
-      case SOURCE_FETCH -> fetch(core, params, rsp);
+      case SOURCE_SCOPE -> use(core, params, s -> scope(s, params, rsp));
+      case SOURCE_DOCS -> use(core, params, s -> docs(s, params, rsp));
+      case SOURCE_IDS -> use(core, params, s -> ids(s, params, rsp));
+      case SOURCE_FETCH -> use(core, params, s -> fetch(s, params, rsp));
       case SOURCE_EXISTS -> exists(core, params, rsp);
-      case SOURCE_MANIFEST -> manifest(core, params, rsp);
-      case SOURCE_FILE -> file(core, params, rsp);
+      case SOURCE_MANIFEST ->
+          use(
+              core,
+              params,
+              s -> SegmentManifest.of(s, s.scope(scope(params))).toMap().forEach(rsp::add));
+      case SOURCE_FILE -> use(core, params, s -> file(s, params, rsp));
+      case SOURCE_RENEW -> use(core, params, s -> rsp.add(Wire.SNAPSHOT, s.id()));
       case SOURCE_RELEASE -> snapshots.release(params.required().get(Wire.SNAPSHOT));
       default -> throw new IllegalArgumentException(command.wireName());
     }
@@ -56,95 +66,104 @@ final class SourceEndpoint {
   static Map<String, Object> describe(SolrCore core) {
     IndexSchema schema = core.getLatestSchema();
     return Map.of(
+        "protocol",
+        PROTOCOL,
         "schemaHash",
-        schemaHash(schema),
-        "uniqueKey",
-        schema.getUniqueKeyField().getName(),
+        Hashing.sha256(Utils.toJSONString(schema.getNamedPropertyValues())),
         "uniqueKeyIsString",
         schema.getUniqueKeyField().getType() instanceof StrField,
         "luceneMajor",
-        Version.LATEST.major);
+        Version.LATEST.major,
+        "unreadableFields",
+        unreadable(schema));
   }
 
   private void pin(SolrCore core, SolrParams params, SolrQueryResponse rsp) throws IOException {
-    SourceSnapshot snapshot =
-        snapshots.pin(core, Duration.ofSeconds(params.getLong(Wire.LEASE, 600)));
+    Duration lease = Duration.ofSeconds(params.getLong(Wire.LEASE, 600));
+    if (lease.compareTo(MIN_LEASE) < 0 || lease.compareTo(MAX_LEASE) > 0) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "Lease out of range: " + lease);
+    }
+    SourceSnapshot snapshot = snapshots.pin(core, lease);
     SolrIndexSearcher searcher = snapshot.searcher();
     rsp.add(Wire.SNAPSHOT, snapshot.id());
-    rsp.add("generation", snapshot.commit().getGeneration());
     rsp.add("maxDoc", searcher.maxDoc());
     rsp.add("numDocs", searcher.numDocs());
     rsp.add("maxVersion", snapshot.maxVersion());
     rsp.add("blocks", snapshot.blocks());
     rsp.add("segmentCount", snapshot.commit().getSegmentCount());
+    rsp.add("createdMajor", snapshot.createdMajor());
     describe(core).forEach(rsp::add);
   }
 
-  private void scope(SolrCore core, SolrParams params, SolrQueryResponse rsp) {
-    Scope scope = scopeOf(core, params);
+  private void scope(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp) {
+    Scope scope = snapshot.scope(scope(params));
     rsp.add(Wire.COUNT, scope.count());
     rsp.add(
         Wire.SLICES,
-        scope.slices(params.getInt(Wire.SLICES, 1)).stream()
+        scope.slices(Math.max(1, Math.min(1024, params.getInt(Wire.SLICES, 1)))).stream()
             .map(range -> List.of(range.from(), range.to()))
             .toList());
   }
 
-  private void docs(SolrCore core, SolrParams params, SolrQueryResponse rsp) {
-    SourceSnapshot snapshot = snapshotOf(core, params);
-    Scope scope = snapshot.scope(ScopeSpec.readFrom(params));
+  private void docs(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp)
+      throws IOException {
+    Scope scope = snapshot.scope(scope(params));
     int to = Math.min(params.required().getInt(Wire.TO), scope.maxDoc());
-    int max = params.getInt(Wire.MAX, 1000);
-    StoredDocuments reader =
-        new StoredDocuments(snapshot.searcher().getSchema(), snapshot.searcher().getDocFetcher());
-    List<SolrInputDocument> page = new ArrayList<>(max);
+    int max = Math.max(1, Math.min(MAX_PAGE_DOCS, params.getInt(Wire.MAX, 1000)));
+    int[] docs = new int[max];
+    int count = 0;
     int doc =
         scope.nextDoc(Math.max(params.required().getInt(Wire.FROM), params.getInt(Wire.CURSOR, 0)));
-    for (; doc < to && page.size() < max; doc = scope.nextDoc(doc + 1)) {
-      page.add(reader.read(doc));
+    for (; doc < to && count < max; doc = scope.nextDoc(doc + 1)) {
+      docs[count++] = doc;
     }
-    rsp.add(Wire.DOCS, page);
+    List<StoredDocuments.Versioned> page =
+        new StoredDocuments(snapshot.searcher()).read(Arrays.copyOf(docs, count));
+    rsp.add(Wire.DOCS, page.stream().map(StoredDocuments.Versioned::document).toList());
+    rsp.add(Wire.VERSIONS, page.stream().map(StoredDocuments.Versioned::version).toList());
     rsp.add(Wire.NEXT, doc < to ? doc : -1);
   }
 
-  private void ids(SolrCore core, SolrParams params, SolrQueryResponse rsp) throws IOException {
-    SourceSnapshot snapshot = snapshotOf(core, params);
-    Scope scope = snapshot.scope(ScopeSpec.readFrom(params));
+  private void ids(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp)
+      throws IOException {
+    Scope scope = snapshot.scope(scope(params));
     IdPages.Page page =
         IdPages.read(
             snapshot.searcher(),
             scope::leafBits,
             Optional.ofNullable(params.get(Wire.AFTER)),
-            params.getInt(Wire.MAX, 10_000));
+            Math.max(1, Math.min(MAX_PAGE_IDS, params.getInt(Wire.MAX, 10_000))));
     rsp.add(Wire.IDS, IdVersion.encode(page.ids()));
     page.next().ifPresent(next -> rsp.add(Wire.NEXT, next));
   }
 
-  private void fetch(SolrCore core, SolrParams params, SolrQueryResponse rsp) throws IOException {
-    SourceSnapshot snapshot = snapshotOf(core, params);
+  private void fetch(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp)
+      throws IOException {
     SolrIndexSearcher searcher = snapshot.searcher();
     IndexSchema schema = searcher.getSchema();
-    StoredDocuments reader = new StoredDocuments(schema, searcher.getDocFetcher());
     String key = schema.getUniqueKeyField().getName();
-    List<SolrInputDocument> found = new ArrayList<>();
-    for (String id : idsOf(params)) {
+    List<Integer> found = new ArrayList<>();
+    for (String id : ids(params)) {
       int doc = searcher.getFirstMatch(new Term(key, schema.indexableUniqueKey(id)));
       if (doc >= 0) {
-        found.add(reader.read(doc));
+        found.add(doc);
       }
     }
-    rsp.add(Wire.DOCS, found);
+    int[] docs = found.stream().mapToInt(Integer::intValue).sorted().toArray();
+    List<StoredDocuments.Versioned> page = new StoredDocuments(searcher).read(docs);
+    rsp.add(Wire.DOCS, page.stream().map(StoredDocuments.Versioned::document).toList());
+    rsp.add(Wire.VERSIONS, page.stream().map(StoredDocuments.Versioned::version).toList());
   }
 
   private void exists(SolrCore core, SolrParams params, SolrQueryResponse rsp) {
     UpdateLog log = core.getUpdateHandler().getUpdateLog();
     if (log == null) {
-      throw new SolrException(ErrorCode.SERVER_ERROR, "Source core has no update log");
+      throw new SolrException(ErrorCode.BAD_REQUEST, "Source core has no update log");
     }
     IndexSchema schema = core.getLatestSchema();
     rsp.add(
         Wire.IDS,
-        idsOf(params).stream()
+        ids(params).stream()
             .filter(
                 id -> {
                   Long version = log.lookupVersion(schema.indexableUniqueKey(id));
@@ -153,54 +172,67 @@ final class SourceEndpoint {
             .toList());
   }
 
-  private void manifest(SolrCore core, SolrParams params, SolrQueryResponse rsp)
+  private void file(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp)
       throws IOException {
-    SourceSnapshot snapshot = snapshotOf(core, params);
-    SegmentManifest.of(snapshot, snapshot.scope(ScopeSpec.readFrom(params)))
-        .toMap()
-        .forEach(rsp::add);
-  }
-
-  private void file(SolrCore core, SolrParams params, SolrQueryResponse rsp) throws IOException {
-    SourceSnapshot snapshot = snapshotOf(core, params);
     String name = params.required().get(Wire.FILE);
     if (!snapshot.commit().getFileNames().contains(name)) {
       throw new SolrException(
           ErrorCode.BAD_REQUEST, "File " + name + " is not part of the snapshot");
     }
     long offset = params.required().getLong(Wire.OFFSET);
-    int length = Math.min(params.required().getInt(Wire.LENGTH), MAX_CHUNK);
+    int length = Math.max(0, Math.min(params.required().getInt(Wire.LENGTH), MAX_CHUNK));
+    transfers.acquireUninterruptibly();
     try (IndexInput input = snapshot.commit().getDirectory().openInput(name, IOContext.READONCE)) {
-      int available = (int) Math.max(0, Math.min(length, input.length() - offset));
-      byte[] bytes = new byte[available];
+      if (offset < 0 || offset > input.length()) {
+        throw new SolrException(ErrorCode.BAD_REQUEST, "Offset " + offset + " outside " + name);
+      }
+      byte[] bytes = new byte[(int) Math.min(length, input.length() - offset)];
       input.seek(offset);
-      input.readBytes(bytes, 0, available);
+      input.readBytes(bytes, 0, bytes.length);
       rsp.add(Wire.BYTES, bytes);
+    } finally {
+      transfers.release();
     }
   }
 
-  private SourceSnapshot snapshotOf(SolrCore core, SolrParams params) {
-    return snapshots.require(params.required().get(Wire.SNAPSHOT), core);
+  private void use(SolrCore core, SolrParams params, SnapshotAction action) throws IOException {
+    snapshots.use(
+        params.required().get(Wire.SNAPSHOT),
+        core,
+        snapshot -> {
+          action.run(snapshot);
+          return null;
+        });
   }
 
-  private Scope scopeOf(SolrCore core, SolrParams params) {
-    return snapshotOf(core, params).scope(ScopeSpec.readFrom(params));
+  private static ScopeSpec scope(SolrParams params) {
+    return ScopeSpec.readFrom(params);
   }
 
-  private static List<String> idsOf(SolrParams params) {
-    return Optional.ofNullable(params.getParams(Wire.IDS)).map(Arrays::asList).orElse(List.of());
-  }
-
-  private static String schemaHash(IndexSchema schema) {
-    try {
-      return HexFormat.of()
-          .formatHex(
-              MessageDigest.getInstance("SHA-256")
-                  .digest(
-                      Utils.toJSONString(schema.getNamedPropertyValues())
-                          .getBytes(StandardCharsets.UTF_8)));
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException(e);
+  private static List<String> ids(SolrParams params) {
+    List<String> ids =
+        Optional.ofNullable(params.getParams(Wire.IDS)).map(Arrays::asList).orElse(List.of());
+    if (ids.size() > MAX_PAGE_IDS) {
+      throw new SolrException(ErrorCode.BAD_REQUEST, "Too many ids in one request");
     }
+    return ids;
+  }
+
+  private static List<String> unreadable(IndexSchema schema) {
+    return schema.getFields().values().stream()
+        .filter(field -> !field.stored())
+        .filter(field -> !(field.hasDocValues() && field.useDocValuesAsStored()))
+        .filter(field -> !schema.isCopyFieldTarget(field))
+        .map(SchemaField::getName)
+        .filter(name -> !name.equals(IndexSchema.ROOT_FIELD_NAME))
+        .filter(name -> !name.equals(IndexSchema.NEST_PATH_FIELD_NAME))
+        .filter(name -> !name.equals(CommonParams.VERSION_FIELD))
+        .sorted()
+        .toList();
+  }
+
+  @FunctionalInterface
+  private interface SnapshotAction {
+    void run(SourceSnapshot snapshot) throws IOException;
   }
 }

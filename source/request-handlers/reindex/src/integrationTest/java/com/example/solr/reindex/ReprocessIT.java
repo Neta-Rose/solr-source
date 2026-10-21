@@ -126,6 +126,74 @@ class ReprocessIT {
   }
 
   @Test
+  void reprocessesInPlaceWithoutLosingConcurrentWritesOrDeletes() throws Exception {
+    String collection = "inplacelive";
+    String shadow = "inplaceshadow";
+    a.create(collection, 3, 2);
+    a.create(shadow, 1, 1);
+    a.index(collection, Corpus.documents(0, 3000));
+    a.index(shadow, Corpus.documents(0, 3000));
+
+    DualWriter writer = new DualWriter(a, collection, a, shadow, 3000);
+    Thread traffic = Thread.ofPlatform().name("in-place-writer").start(writer);
+    Map<String, Object> status;
+    try {
+      status = a.run(collection, "update.chain", "enrich", "batchSize", "50", "threads", "2");
+    } finally {
+      writer.stop();
+      traffic.join();
+    }
+    a.commit(collection);
+    a.commit(shadow);
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    assertThat(writer.operations()).isPositive();
+    Map<String, SolrDocument> reprocessed = a.documents(collection, "*:*");
+    Map<String, SolrDocument> expected = a.documents(shadow, "*:*");
+    assertThat(reprocessed.keySet()).isEqualTo(expected.keySet());
+    reprocessed.forEach(
+        (id, doc) ->
+            assertThat(doc.getFieldValue("title"))
+                .as("title of %s", id)
+                .isEqualTo(expected.get(id).getFieldValue("title")));
+  }
+
+  @Test
+  void refusesToDropFieldsThatCannotBeReadBack() throws Exception {
+    String source = "lossy";
+    a.uploadVariant(
+        "lossy",
+        "<field name=\"secret_l\" type=\"plong\" indexed=\"true\" stored=\"false\""
+            + " docValues=\"false\"/>");
+    a.create(source, "lossy", 1, 1);
+    a.index(source, Corpus.documents(0, 10));
+    String target = "lossycopy";
+    b.create(target, 1, 1);
+
+    assertThatThrownBy(
+            () -> b.run(target, "source.zkHost", a.zkHost(), "source.collection", source))
+        .hasMessageContaining("secret_l")
+        .hasMessageContaining("allowLossy");
+    Map<String, Object> status =
+        b.run(
+            target, "source.zkHost", a.zkHost(), "source.collection", source, "allowLossy", "true");
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    assertThat(b.count(target, "*:*")).isEqualTo(10);
+  }
+
+  @Test
+  void refusesARouteFieldThatCannotRouteDocuments() throws Exception {
+    String target = "badroute";
+    b.createRoutedBy(target, 2, "tags");
+
+    Map<String, Object> status = b.run(target, remote());
+
+    assertThat(status.get("state")).isEqualTo("FAILED");
+    assertThat((String) status.get("error")).contains("Route field tags");
+    assertThat(b.count(target, "*:*")).isZero();
+  }
+
+  @Test
   void rejectsASecondJobOnTheSameCollection() throws Exception {
     String target = "exclusive";
     b.create(target, 1, 1);
@@ -156,11 +224,10 @@ class ReprocessIT {
     String target = "unknown";
     b.create(target, 1, 1);
 
-    Map<String, Object> status =
-        b.run(target, "source.zkHost", a.zkHost(), "source.collection", "missing");
-
-    assertThat(status.get("state")).isEqualTo("FAILED");
-    assertThat((String) status.get("error")).contains("missing");
+    assertThatThrownBy(
+            () -> b.run(target, "source.zkHost", a.zkHost(), "source.collection", "missing"))
+        .hasMessageContaining("missing");
+    assertThat(b.status(target).get("state")).isEqualTo("IDLE");
   }
 
   @Test

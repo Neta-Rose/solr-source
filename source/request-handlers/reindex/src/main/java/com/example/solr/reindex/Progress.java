@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.LongAdder;
 
 final class Progress {
 
+  final LongAdder expected = new LongAdder();
   final LongAdder fetched = new LongAdder();
   final LongAdder written = new LongAdder();
   final LongAdder skipped = new LongAdder();
@@ -25,6 +26,7 @@ final class Progress {
 
   Map<String, Object> toMap() {
     Map<String, Object> map = new LinkedHashMap<>();
+    map.put("expected", expected.sum());
     map.put("fetched", fetched.sum());
     map.put("written", written.sum());
     map.put("skipped", skipped.sum());

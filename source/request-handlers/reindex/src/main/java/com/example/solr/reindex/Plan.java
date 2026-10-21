@@ -40,8 +40,7 @@ record Plan(Map<String, CoreRef> sources, List<TargetShard> targets, Optional<St
       ClusterState sourceState,
       String sourceCollection,
       ClusterState targetState,
-      String targetCollection,
-      String salt) {
+      String targetCollection) {
     DocCollection source = collection(sourceState, sourceCollection);
     DocCollection target = collection(targetState, targetCollection);
     if (!(target.getRouter() instanceof CompositeIdRouter)) {
@@ -53,7 +52,7 @@ record Plan(Map<String, CoreRef> sources, List<TargetShard> targets, Optional<St
     Map<String, CoreRef> sources = new LinkedHashMap<>();
     source.getActiveSlices().stream()
         .sorted(Comparator.comparing(Slice::getName))
-        .forEach(slice -> sources.put(slice.getName(), pick(slice, sourceLive, salt)));
+        .forEach(slice -> sources.put(slice.getName(), pick(slice, sourceLive)));
     List<TargetShard> targets =
         target.getActiveSlices().stream()
             .sorted(Comparator.comparing(Slice::getName))
@@ -96,18 +95,14 @@ record Plan(Map<String, CoreRef> sources, List<TargetShard> targets, Optional<St
     return new TargetShard(slice.getName(), CoreRef.of(leader), replicas, parts);
   }
 
-  private static CoreRef pick(Slice slice, Set<String> live, String salt) {
-    List<Replica> candidates =
-        slice.getReplicas(replica -> replica.isActive(live)).stream()
-            .sorted(Comparator.comparing(Replica::getCoreName))
-            .toList();
-    if (candidates.isEmpty()) {
+  private static CoreRef pick(Slice slice, Set<String> live) {
+    Replica leader = slice.getLeader();
+    if (leader == null || !leader.isActive(live)) {
       throw new SolrException(
           ErrorCode.SERVICE_UNAVAILABLE,
-          "Source shard " + slice.getName() + " has no active replica");
+          "Source shard " + slice.getName() + " has no active leader");
     }
-    return CoreRef.of(
-        candidates.get(Math.floorMod((salt + slice.getName()).hashCode(), candidates.size())));
+    return CoreRef.of(leader);
   }
 
   private static DocCollection collection(ClusterState state, String name) {

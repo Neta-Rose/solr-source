@@ -31,17 +31,21 @@ package com.example.solr.reindex;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.apache.solr.cloud.CloudDescriptor;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.SolrParams;
+import org.apache.solr.common.util.NamedList;
 import org.apache.solr.core.CloseHook;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.handler.RequestHandlerBase;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.response.SolrQueryResponse;
 import org.apache.solr.security.AuthorizationContext;
+import org.apache.solr.security.PKIAuthenticationPlugin;
 import org.apache.solr.security.PermissionNameProvider;
 import org.apache.solr.util.plugin.SolrCoreAware;
 
@@ -49,6 +53,13 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
 
   private NodeServices services;
   private SourceEndpoint sourceEndpoint;
+  private SourceRegistry sources = SourceRegistry.empty();
+
+  @Override
+  public void init(NamedList<?> args) {
+    super.init(args);
+    sources = SourceRegistry.from(args);
+  }
 
   @Override
   public void inform(SolrCore core) {
@@ -72,6 +83,10 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
     }
     SolrParams params = req.getParams();
     Command command = Command.parse(params.get(Wire.COMMAND, Command.STATUS.wireName()));
+    if (command.nodeOnly() && !fromClusterNode(req)) {
+      throw new SolrException(
+          ErrorCode.FORBIDDEN, command.wireName() + " is reserved for cluster nodes");
+    }
     String collection = cloud.getCollectionName();
     switch (command) {
       case START -> start(req, rsp, collection);
@@ -92,17 +107,52 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
 
   private void start(SolrQueryRequest req, SolrQueryResponse rsp, String collection) {
     String handler = handlerPath(req);
-    ReindexRequest request = ReindexRequest.parse(req.getParams(), handler, collection);
+    ReindexRequest request =
+        localized(ReindexRequest.parse(req.getParams(), handler, collection, sources));
+    Preflight.check(req.getCore(), request);
     JobRecord record =
         new JobRecord(
             UUID.randomUUID().toString(),
             collection,
             services.container().getZkController().getNodeName(),
             request);
-    services.jobStore().claim(collection, record.id(), record.toMap());
-    services.launch(record.id(), new Orchestrator(record, services, handler));
+    Orchestrator orchestrator = new Orchestrator(record, services, handler);
+    orchestrator.preflight();
+    JobStore store = services.jobStore();
+    Optional<Map<String, Object>> previous = store.load(collection);
+    store.claim(collection, record.id(), record.toMap());
+    try {
+      orchestrator.recoverAbandoned(previous);
+      services.launch(record.id(), orchestrator);
+    } catch (RuntimeException e) {
+      store.release(collection, record.id());
+      throw e;
+    }
     rsp.add(Wire.JOB, record.id());
     rsp.add("status", record.toMap());
+  }
+
+  private ReindexRequest localized(ReindexRequest request) {
+    SourceSpec source = request.source();
+    String local = services.container().getZkController().getZkServerAddress();
+    if (source.zkHost().map(host -> sameEnsemble(host, local)).orElse(false)) {
+      return request.withSource(
+          new SourceSpec(
+              Optional.empty(),
+              Optional.empty(),
+              source.collection(),
+              Optional.empty(),
+              Optional.empty(),
+              source.handler()));
+    }
+    return request;
+  }
+
+  private static boolean sameEnsemble(String zkHost, String local) {
+    SourceSpec remote = SourceSpec.remote(zkHost);
+    SourceSpec self = SourceSpec.remote(local);
+    return Set.copyOf(remote.zkServers()).equals(Set.copyOf(self.zkServers()))
+        && remote.zkChroot().orElse("/").equals(self.zkChroot().orElse("/"));
   }
 
   private void status(SolrQueryResponse rsp, String collection) {
@@ -116,7 +166,8 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
   }
 
   private void runPhase(SolrCore core, SolrParams params, String collection) {
-    PhaseSpec spec = PhaseSpec.fromJson(params.required().get(Wire.SPEC), localDefaults());
+    PhaseSpec spec = PhaseSpec.fromJson(params.required().get(Wire.SPEC), sources);
+    spec.requireKnownSources(services.sourceState(spec.request().source()).get());
     JobStore store = services.jobStore();
     services
         .tasks()
@@ -128,8 +179,10 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
             () -> store.wanted(collection, spec.job()));
   }
 
-  private SolrParams localDefaults() {
-    return SolrParams.wrapDefaults(invariants, defaults);
+  @SuppressWarnings("ReferenceEquality")
+  private boolean fromClusterNode(SolrQueryRequest req) {
+    return services.container().getAuthenticationPlugin() == null
+        || req.getUserPrincipal() == PKIAuthenticationPlugin.CLUSTER_MEMBER_NODE;
   }
 
   private static String handlerPath(SolrQueryRequest req) {
@@ -144,6 +197,11 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
 
   @Override
   public PermissionNameProvider.Name getPermissionName(AuthorizationContext request) {
-    return PermissionNameProvider.Name.UPDATE_PERM;
+    String command = request.getParams().get(Wire.COMMAND, Command.STATUS.wireName());
+    return switch (Command.parse(command)) {
+      case STATUS, TARGET_DESCRIBE, TARGET_STATUS -> PermissionNameProvider.Name.READ_PERM;
+      case START, ABORT, TARGET_RUN, TARGET_ABORT -> PermissionNameProvider.Name.UPDATE_PERM;
+      default -> PermissionNameProvider.Name.READ_PERM;
+    };
   }
 }

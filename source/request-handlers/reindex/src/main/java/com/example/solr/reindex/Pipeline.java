@@ -7,6 +7,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
@@ -35,14 +36,15 @@ final class Pipeline {
       Executor producerExecutor,
       Executor consumerExecutor,
       Cancellation cancellation) {
-    BlockingQueue<T> queue = new ArrayBlockingQueue<>(Math.max(2, consumers * 2));
+    BlockingQueue<T> queue = new ArrayBlockingQueue<>(Math.max(1, consumers));
+    Semaphore inFlight = new Semaphore(Math.max(2, consumers * 2));
     AtomicBoolean drained = new AtomicBoolean();
     CompletableFuture<?>[] producers =
         sources.stream()
             .map(
                 source ->
                     CompletableFuture.runAsync(
-                        guarded(() -> pump(source, queue, cancellation), cancellation),
+                        guarded(() -> pump(source, queue, inFlight, cancellation), cancellation),
                         producerExecutor))
             .toArray(CompletableFuture[]::new);
     CompletableFuture<Void> produced =
@@ -52,7 +54,9 @@ final class Pipeline {
             .mapToObj(
                 i ->
                     CompletableFuture.runAsync(
-                        guarded(() -> drain(queue, drained, sink, cancellation), cancellation),
+                        guarded(
+                            () -> drain(queue, drained, inFlight, sink, cancellation),
+                            cancellation),
                         consumerExecutor))
             .toArray(CompletableFuture[]::new);
     return CompletableFuture.allOf(
@@ -67,17 +71,32 @@ final class Pipeline {
             });
   }
 
-  private static <T> void pump(Source<T> source, BlockingQueue<T> queue, Cancellation cancellation)
+  private static <T> void pump(
+      Source<T> source, BlockingQueue<T> queue, Semaphore inFlight, Cancellation cancellation)
       throws Exception {
-    for (Optional<T> item = next(source, cancellation);
-        item.isPresent();
-        item = next(source, cancellation)) {
+    while (acquire(inFlight, cancellation)) {
+      Optional<T> item = next(source, cancellation);
+      if (item.isEmpty()) {
+        inFlight.release();
+        return;
+      }
       while (!queue.offer(item.get(), POLL_MILLIS, TimeUnit.MILLISECONDS)) {
         if (cancellation.cancelled()) {
+          inFlight.release();
           return;
         }
       }
     }
+  }
+
+  private static boolean acquire(Semaphore inFlight, Cancellation cancellation)
+      throws InterruptedException {
+    while (!inFlight.tryAcquire(POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+      if (cancellation.cancelled()) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static <T> Optional<T> next(Source<T> source, Cancellation cancellation)
@@ -86,13 +105,21 @@ final class Pipeline {
   }
 
   private static <T> void drain(
-      BlockingQueue<T> queue, AtomicBoolean drained, Sink<T> sink, Cancellation cancellation)
+      BlockingQueue<T> queue,
+      AtomicBoolean drained,
+      Semaphore inFlight,
+      Sink<T> sink,
+      Cancellation cancellation)
       throws Exception {
     while (!cancellation.cancelled()) {
       boolean finished = drained.get();
       T item = queue.poll(POLL_MILLIS, TimeUnit.MILLISECONDS);
       if (item != null) {
-        sink.accept(item);
+        try {
+          sink.accept(item);
+        } finally {
+          inFlight.release();
+        }
       } else if (finished) {
         return;
       }

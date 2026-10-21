@@ -1,10 +1,14 @@
 package com.example.solr.reindex;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.LongPredicate;
+import java.util.function.Predicate;
 import org.apache.lucene.util.BytesRef;
+import org.apache.solr.cloud.CloudDescriptor;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.SolrInputDocument;
@@ -13,10 +17,13 @@ import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.UpdateParams;
 import org.apache.solr.common.util.SimpleOrderedMap;
 import org.apache.solr.core.SolrCore;
+import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.request.SolrRequestInfo;
 import org.apache.solr.response.SolrQueryResponse;
+import org.apache.solr.schema.CopyField;
 import org.apache.solr.schema.IndexSchema;
 import org.apache.solr.update.AddUpdateCommand;
+import org.apache.solr.update.CommitUpdateCommand;
 import org.apache.solr.update.DeleteUpdateCommand;
 import org.apache.solr.update.UpdateLog;
 import org.apache.solr.update.processor.UpdateRequestProcessor;
@@ -26,11 +33,13 @@ final class CasWriter {
 
   private final SolrCore core;
   private final Optional<String> chainName;
+  private final Set<String> skipFields;
   private final UpdateLog updateLog;
 
-  CasWriter(SolrCore core, Optional<String> chainName) {
+  CasWriter(SolrCore core, Optional<String> chainName, List<String> skipFields) {
     this.core = core;
     this.chainName = chainName;
+    this.skipFields = Set.copyOf(skipFields);
     this.updateLog = core.getUpdateHandler().getUpdateLog();
     if (updateLog == null) {
       throw new SolrException(ErrorCode.BAD_REQUEST, "Target core needs an update log");
@@ -41,35 +50,45 @@ final class CasWriter {
     return updateLog.getVersionInfo().getNewClock();
   }
 
+  void commitLocally() throws IOException {
+    try (CoreRequest request = new CoreRequest(core, new ModifiableSolrParams())) {
+      core.getUpdateHandler().commit(new CommitUpdateCommand(request, false));
+    }
+  }
+
   Optional<Long> currentVersion(String id) {
     return Optional.ofNullable(updateLog.lookupVersion(indexed(id)));
   }
 
-  Outcome upsert(List<SolrInputDocument> documents, long mark) throws IOException {
-    IndexSchema schema = core.getLatestSchema();
-    String key = schema.getUniqueKeyField().getName();
+  Outcome upsertExact(List<StoredDocuments.Versioned> documents) throws IOException {
     return withProcessor(
         (request, processor) -> {
-          long written = 0;
-          long skipped = 0;
+          Outcome outcome = Outcome.NONE;
+          for (StoredDocuments.Versioned entry : documents) {
+            outcome = outcome.plus(add(request, processor, entry.document(), entry.version()));
+          }
+          return outcome;
+        });
+  }
+
+  Outcome upsertSince(List<SolrInputDocument> documents, long mark, Predicate<String> existedAtMark)
+      throws IOException {
+    String key = core.getLatestSchema().getUniqueKeyField().getName();
+    return withProcessor(
+        (request, processor) -> {
+          Outcome outcome = Outcome.NONE;
           for (SolrInputDocument document : documents) {
-            Long current = updateLog.lookupVersion(indexed(document.getFieldValue(key).toString()));
-            if (current != null && Math.abs(current) > mark) {
-              skipped++;
-              continue;
-            }
-            document.setField(
-                CommonParams.VERSION_FIELD, current == null || current < 0 ? -1L : current);
-            AddUpdateCommand command = new AddUpdateCommand(request);
-            command.solrDoc = document;
-            processor.processAdd(command);
-            if (command.getVersion() == 0) {
-              skipped++;
+            String id = document.getFieldValue(key).toString();
+            Long current = updateLog.lookupVersion(indexed(id));
+            boolean absent = current == null || current < 0;
+            if ((current != null && Math.abs(current) > mark)
+                || (absent && existedAtMark.test(id))) {
+              outcome = outcome.plus(Outcome.SKIPPED);
             } else {
-              written++;
+              outcome = outcome.plus(add(request, processor, document, absent ? -1L : current));
             }
           }
-          return new Outcome(written, skipped);
+          return outcome;
         });
   }
 
@@ -100,7 +119,33 @@ final class CasWriter {
         });
   }
 
+  private Outcome add(
+      SolrQueryRequest request,
+      UpdateRequestProcessor processor,
+      SolrInputDocument document,
+      long expectedVersion)
+      throws IOException {
+    prepare(document);
+    document.setField(CommonParams.VERSION_FIELD, expectedVersion);
+    AddUpdateCommand command = new AddUpdateCommand(request);
+    command.solrDoc = document;
+    processor.processAdd(command);
+    return command.getVersion() == 0 ? Outcome.SKIPPED : Outcome.WRITTEN;
+  }
+
+  private void prepare(SolrInputDocument document) {
+    IndexSchema schema = core.getLatestSchema();
+    Set<String> derived = new HashSet<>(skipFields);
+    for (String field : document.getFieldNames()) {
+      for (CopyField copy : schema.getCopyFieldsList(field)) {
+        derived.add(copy.getDestination().getName());
+      }
+    }
+    derived.forEach(document::removeField);
+  }
+
   private Outcome withProcessor(Work work) throws IOException {
+    requireLeadership();
     ModifiableSolrParams params = new ModifiableSolrParams();
     chainName.ifPresent(name -> params.set(UpdateParams.UPDATE_CHAIN, name));
     params.set(CommonParams.FAIL_ON_VERSION_CONFLICTS, false);
@@ -108,7 +153,9 @@ final class CasWriter {
     try (CoreRequest request = new CoreRequest(core, params)) {
       SolrQueryResponse response = new SolrQueryResponse();
       response.addResponseHeader(new SimpleOrderedMap<>());
-      SolrRequestInfo.setRequestInfo(new SolrRequestInfo(request, response));
+      SolrRequestInfo info = new SolrRequestInfo(request, response);
+      info.setUseServerToken(true);
+      SolrRequestInfo.setRequestInfo(info);
       try {
         UpdateRequestProcessor processor = chain.createProcessor(request, response);
         try {
@@ -127,18 +174,29 @@ final class CasWriter {
     }
   }
 
+  private void requireLeadership() {
+    CloudDescriptor cloud = core.getCoreDescriptor().getCloudDescriptor();
+    if (cloud != null && !cloud.isLeader()) {
+      throw new SolrException(
+          ErrorCode.SERVICE_UNAVAILABLE,
+          core.getName() + " is no longer the shard leader; the job must be restarted");
+    }
+  }
+
   private BytesRef indexed(String id) {
     return core.getLatestSchema().indexableUniqueKey(id);
   }
 
   @FunctionalInterface
   private interface Work {
-    Outcome run(CoreRequest request, UpdateRequestProcessor processor) throws IOException;
+    Outcome run(SolrQueryRequest request, UpdateRequestProcessor processor) throws IOException;
   }
 
   record Outcome(long applied, long skipped) {
 
     static final Outcome NONE = new Outcome(0, 0);
+    static final Outcome WRITTEN = new Outcome(1, 0);
+    static final Outcome SKIPPED = new Outcome(0, 1);
 
     Outcome plus(Outcome other) {
       return new Outcome(applied + other.applied, skipped + other.skipped);

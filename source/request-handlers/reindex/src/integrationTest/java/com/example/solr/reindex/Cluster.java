@@ -65,6 +65,23 @@ final class Cluster {
     cluster.waitForActiveCollection(collection, shards, shards * replicas);
   }
 
+  void createWithTlogReplicas(String collection, int shards, int replicas) throws Exception {
+    CollectionAdminRequest.createCollection(collection, CONFIG, shards, 0, replicas, 0)
+        .process(client());
+    cluster.waitForActiveCollection(collection, shards, shards * replicas);
+  }
+
+  void createRoutedBy(String collection, int shards, String routeField) throws Exception {
+    CollectionAdminRequest.createCollection(collection, CONFIG, shards, 1)
+        .setRouterField(routeField)
+        .process(client());
+    cluster.waitForActiveCollection(collection, shards, shards);
+  }
+
+  void commit(String collection) throws Exception {
+    client().commit(collection);
+  }
+
   void uploadVariant(String name, String extraField) throws Exception {
     Path variant = Files.createTempDirectory(home, name);
     try (var files = Files.walk(configSet())) {

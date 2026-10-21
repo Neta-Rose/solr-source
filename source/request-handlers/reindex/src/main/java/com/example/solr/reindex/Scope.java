@@ -2,7 +2,10 @@ package com.example.solr.reindex;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
@@ -12,15 +15,19 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.CharsRefBuilder;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.CompositeIdRouter;
 import org.apache.solr.common.cloud.DocRouter;
+import org.apache.solr.common.util.Hash;
 import org.apache.solr.request.SolrQueryRequest;
 import org.apache.solr.schema.IndexSchema;
 import org.apache.solr.schema.SchemaField;
+import org.apache.solr.schema.StrField;
+import org.apache.solr.search.BitDocSet;
 import org.apache.solr.search.DocIterator;
 import org.apache.solr.search.DocSet;
 import org.apache.solr.search.QParser;
@@ -39,34 +46,51 @@ final class Scope {
     this.count = docs.cardinality();
   }
 
-  static Scope compute(SolrIndexSearcher searcher, ScopeSpec spec, SolrQueryRequest parser)
+  static Scope compute(
+      SolrIndexSearcher searcher,
+      ScopeSpec spec,
+      SolrQueryRequest parser,
+      Map<String, FixedBitSet> rangeCache)
       throws IOException {
-    IndexSchema schema = searcher.getSchema();
-    FixedBitSet matching = toBits(searcher.getDocSet(queries(spec, parser)), searcher.maxDoc());
-    FixedBitSet routed =
-        spec.range().isPresent()
-            ? restrictToRange(
-                searcher,
-                matching,
-                routeField(schema, spec.routeField()),
-                DocRouter.DEFAULT.fromString(spec.range().get()))
-            : matching;
-    return new Scope(hasBlocks(searcher) ? expandToBlocks(searcher, routed) : routed);
+    FixedBitSet selected = toBits(searcher.getDocSet(queries(spec, parser)), searcher.maxDoc());
+    if (spec.range().isPresent()) {
+      SchemaField field = routeField(searcher.getSchema(), spec.routeField());
+      String key = spec.range().get() + '|' + field.getName();
+      FixedBitSet routed = rangeCache.get(key);
+      if (routed == null) {
+        routed = rangeBits(searcher, field, DocRouter.DEFAULT.fromString(spec.range().get()));
+        rangeCache.putIfAbsent(key, routed);
+      }
+      selected.and(routed);
+    }
+    return new Scope(hasBlocks(searcher) ? expandToBlocks(searcher, selected) : selected);
   }
 
   static boolean hasBlocks(SolrIndexSearcher searcher) throws IOException {
-    if (!searcher.getSchema().isUsableForChildDocs()) {
+    IndexSchema schema = searcher.getSchema();
+    if (!schema.isUsableForChildDocs()) {
       return false;
     }
-    for (LeafReaderContext leaf : searcher.getRawReader().leaves()) {
-      Terms nestPaths = leaf.reader().terms(IndexSchema.NEST_PATH_FIELD_NAME);
-      Terms roots = leaf.reader().terms(IndexSchema.ROOT_FIELD_NAME);
-      if ((nestPaths != null && nestPaths.getDocCount() > 0)
-          || (roots != null && roots.size() >= 0 && roots.getDocCount() > roots.size())) {
-        return true;
-      }
+    return (schema.getFieldOrNull(IndexSchema.NEST_PATH_FIELD_NAME) != null
+            && anyLiveDocument(searcher, IndexSchema.NEST_PATH_FIELD_NAME))
+        || anyBlockOfSeveralLiveDocuments(searcher);
+  }
+
+  static SchemaField routeField(IndexSchema schema, Optional<String> configured) {
+    SchemaField field =
+        configured
+            .map(schema::getField)
+            .orElseGet(
+                () ->
+                    schema.isUsableForChildDocs()
+                        ? schema.getField(IndexSchema.ROOT_FIELD_NAME)
+                        : schema.getUniqueKeyField());
+    if (!field.indexed() || !(field.getType() instanceof StrField) || field.multiValued()) {
+      throw new SolrException(
+          ErrorCode.BAD_REQUEST,
+          "Route field " + field.getName() + " must be an indexed, single valued string field");
     }
-    return false;
+    return field;
   }
 
   long count() {
@@ -75,10 +99,6 @@ final class Scope {
 
   int maxDoc() {
     return docs.length();
-  }
-
-  boolean contains(int globalDoc) {
-    return docs.get(globalDoc);
   }
 
   int nextDoc(int fromInclusive) {
@@ -112,11 +132,11 @@ final class Scope {
   }
 
   long[] leafWords(LeafReaderContext leaf) {
+    int base = leaf.docBase;
+    int end = base + leaf.reader().maxDoc();
     FixedBitSet slice = new FixedBitSet(leaf.reader().maxDoc());
-    for (int doc = nextDoc(leaf.docBase);
-        doc < leaf.docBase + leaf.reader().maxDoc();
-        doc = nextDoc(doc + 1)) {
-      slice.set(doc - leaf.docBase);
+    for (int doc = nextDoc(base); doc < end; doc = nextDoc(doc + 1)) {
+      slice.set(doc - base);
     }
     return slice.getBits();
   }
@@ -139,18 +159,13 @@ final class Scope {
     return slices;
   }
 
-  static SchemaField routeField(IndexSchema schema, java.util.Optional<String> configured) {
-    return configured
-        .map(schema::getField)
-        .orElseGet(
-            () ->
-                schema.isUsableForChildDocs()
-                    ? schema.getField(IndexSchema.ROOT_FIELD_NAME)
-                    : schema.getUniqueKeyField());
-  }
-
-  static int hash(String routeValue) {
-    return ROUTER.sliceHash(routeValue, null, null, null);
+  static int hash(CharSequence routeValue) {
+    for (int i = 0; i < routeValue.length(); i++) {
+      if (routeValue.charAt(i) == CompositeIdRouter.SEPARATOR) {
+        return ROUTER.sliceHash(routeValue.toString(), null, null, null);
+      }
+    }
+    return Hash.murmurhash3_x86_32(routeValue, 0, routeValue.length(), 0);
   }
 
   private static List<Query> queries(ScopeSpec spec, SolrQueryRequest parser) {
@@ -168,6 +183,9 @@ final class Scope {
   }
 
   private static FixedBitSet toBits(DocSet set, int maxDoc) {
+    if (set instanceof BitDocSet bits && bits.getBits().length() == maxDoc) {
+      return bits.getBits().clone();
+    }
     FixedBitSet bits = new FixedBitSet(maxDoc);
     DocIterator iterator = set.iterator();
     while (iterator.hasNext()) {
@@ -176,19 +194,19 @@ final class Scope {
     return bits;
   }
 
-  private static FixedBitSet restrictToRange(
-      SolrIndexSearcher searcher, FixedBitSet matching, SchemaField field, DocRouter.Range range)
-      throws IOException {
-    FixedBitSet kept = new FixedBitSet(matching.length());
+  private static FixedBitSet rangeBits(
+      SolrIndexSearcher searcher, SchemaField field, DocRouter.Range range) throws IOException {
+    FixedBitSet kept = new FixedBitSet(searcher.maxDoc());
     forEachTerm(
         searcher,
         field,
         (leaf, value, postings) -> {
           if (range.includes(hash(value))) {
+            Bits live = leaf.reader().getLiveDocs();
             for (int doc = postings.nextDoc();
                 doc != DocIdSetIterator.NO_MORE_DOCS;
                 doc = postings.nextDoc()) {
-              if (matching.get(leaf.docBase + doc)) {
+              if (live == null || live.get(doc)) {
                 kept.set(leaf.docBase + doc);
               }
             }
@@ -200,39 +218,87 @@ final class Scope {
   private static FixedBitSet expandToBlocks(SolrIndexSearcher searcher, FixedBitSet selected)
       throws IOException {
     FixedBitSet expanded = new FixedBitSet(selected.length());
-    SchemaField root = searcher.getSchema().getField(IndexSchema.ROOT_FIELD_NAME);
-    int[] block = new int[16];
+    int[][] members = {new int[16]};
     forEachTerm(
         searcher,
-        root,
-        new TermVisitor() {
-          private int[] members = block;
-
-          @Override
-          public void visit(LeafReaderContext leaf, String value, PostingsEnum postings)
-              throws IOException {
-            Bits live = leaf.reader().getLiveDocs();
-            int size = 0;
-            boolean any = false;
-            for (int doc = postings.nextDoc();
-                doc != DocIdSetIterator.NO_MORE_DOCS;
-                doc = postings.nextDoc()) {
-              if (live == null || live.get(doc)) {
-                if (size == members.length) {
-                  members = java.util.Arrays.copyOf(members, size * 2);
-                }
-                members[size++] = leaf.docBase + doc;
-                any |= selected.get(leaf.docBase + doc);
+        searcher.getSchema().getField(IndexSchema.ROOT_FIELD_NAME),
+        (leaf, value, postings) -> {
+          Bits live = leaf.reader().getLiveDocs();
+          int size = 0;
+          boolean any = false;
+          for (int doc = postings.nextDoc();
+              doc != DocIdSetIterator.NO_MORE_DOCS;
+              doc = postings.nextDoc()) {
+            if (live == null || live.get(doc)) {
+              if (size == members[0].length) {
+                members[0] = Arrays.copyOf(members[0], size * 2);
               }
+              members[0][size++] = leaf.docBase + doc;
+              any |= selected.get(leaf.docBase + doc);
             }
-            if (any) {
-              for (int i = 0; i < size; i++) {
-                expanded.set(members[i]);
-              }
+          }
+          if (any) {
+            for (int i = 0; i < size; i++) {
+              expanded.set(members[0][i]);
             }
           }
         });
     return expanded;
+  }
+
+  private static boolean anyLiveDocument(SolrIndexSearcher searcher, String field)
+      throws IOException {
+    for (LeafReaderContext leaf : searcher.getRawReader().leaves()) {
+      Terms terms = leaf.reader().terms(field);
+      if (terms == null) {
+        continue;
+      }
+      Bits live = leaf.reader().getLiveDocs();
+      TermsEnum termsEnum = terms.iterator();
+      PostingsEnum postings = null;
+      for (BytesRef term = termsEnum.next(); term != null; term = termsEnum.next()) {
+        postings = termsEnum.postings(postings, PostingsEnum.NONE);
+        for (int doc = postings.nextDoc();
+            doc != DocIdSetIterator.NO_MORE_DOCS;
+            doc = postings.nextDoc()) {
+          if (live == null || live.get(doc)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean anyBlockOfSeveralLiveDocuments(SolrIndexSearcher searcher)
+      throws IOException {
+    for (LeafReaderContext leaf : searcher.getRawReader().leaves()) {
+      Terms terms = leaf.reader().terms(IndexSchema.ROOT_FIELD_NAME);
+      if (terms == null || terms.getDocCount() <= terms.size()) {
+        continue;
+      }
+      Bits live = leaf.reader().getLiveDocs();
+      TermsEnum termsEnum = terms.iterator();
+      PostingsEnum postings = null;
+      for (BytesRef term = termsEnum.next(); term != null; term = termsEnum.next()) {
+        if (termsEnum.docFreq() < 2) {
+          continue;
+        }
+        postings = termsEnum.postings(postings, PostingsEnum.NONE);
+        int liveMembers = 0;
+        for (int doc = postings.nextDoc();
+            doc != DocIdSetIterator.NO_MORE_DOCS && liveMembers < 2;
+            doc = postings.nextDoc()) {
+          if (live == null || live.get(doc)) {
+            liveMembers++;
+          }
+        }
+        if (liveMembers > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static void forEachTerm(
@@ -246,7 +312,7 @@ final class Scope {
       TermsEnum termsEnum = terms.iterator();
       PostingsEnum postings = null;
       for (BytesRef term = termsEnum.next(); term != null; term = termsEnum.next()) {
-        String value = field.getType().indexedToReadable(term, chars).toString();
+        CharsRef value = field.getType().indexedToReadable(term, chars);
         postings = termsEnum.postings(postings, PostingsEnum.NONE);
         visitor.visit(leaf, value, postings);
       }
@@ -255,7 +321,8 @@ final class Scope {
 
   @FunctionalInterface
   private interface TermVisitor {
-    void visit(LeafReaderContext leaf, String value, PostingsEnum postings) throws IOException;
+    void visit(LeafReaderContext leaf, CharSequence value, PostingsEnum postings)
+        throws IOException;
   }
 
   record DocRange(int from, int to) {}

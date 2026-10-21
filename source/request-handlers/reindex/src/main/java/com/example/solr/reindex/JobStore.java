@@ -13,6 +13,8 @@ import org.apache.zookeeper.KeeperException;
 
 final class JobStore {
 
+  static final String LOST = "LOST";
+
   private static final String ROOT = "/reindex";
 
   private final SolrZkClient zk;
@@ -75,8 +77,11 @@ final class JobStore {
           @SuppressWarnings("unchecked")
           Map<String, Object> record =
               new LinkedHashMap<>((Map<String, Object>) Utils.fromJSON(data));
-          Optional<String> runningJob = runningJob(collection);
-          record.put("owned", runningJob.filter(record.get("id")::equals).isPresent());
+          boolean owned = runningJob(collection).filter(record.get("id")::equals).isPresent();
+          record.put("owned", owned);
+          if (!owned && JobRecord.State.RUNNING.name().equals(record.get(Wire.STATE))) {
+            record.put(Wire.STATE, LOST);
+          }
           return Optional.of(record);
         });
   }
@@ -84,20 +89,38 @@ final class JobStore {
   boolean requestAbort(String collection) {
     return zookeeper(
         () -> {
-          if (runningJob(collection).isEmpty()) {
+          Optional<String> job = runningJob(collection);
+          if (job.isEmpty()) {
             return false;
           }
           try {
-            zk.create(abort(collection), new byte[0], CreateMode.PERSISTENT);
+            zk.create(
+                abort(collection),
+                job.get().getBytes(StandardCharsets.UTF_8),
+                CreateMode.PERSISTENT);
           } catch (KeeperException.NodeExistsException e) {
-            return true;
+            zk.setData(abort(collection), job.get().getBytes(StandardCharsets.UTF_8), -1);
           }
           return true;
         });
   }
 
+  boolean ownedBy(String collection, String job) {
+    return zookeeper(() -> owns(collection, job));
+  }
+
   boolean wanted(String collection, String job) {
-    return zookeeper(() -> owns(collection, job) && !zk.exists(abort(collection)));
+    return zookeeper(() -> owns(collection, job) && !abortRequested(collection, job));
+  }
+
+  private boolean abortRequested(String collection, String job)
+      throws KeeperException, InterruptedException {
+    try {
+      return job.equals(
+          new String(zk.getData(abort(collection), null, null), StandardCharsets.UTF_8));
+    } catch (KeeperException.NoNodeException e) {
+      return false;
+    }
   }
 
   private boolean owns(String collection, String job) throws KeeperException, InterruptedException {

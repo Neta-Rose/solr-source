@@ -18,42 +18,57 @@ import org.slf4j.LoggerFactory;
 final class SourceSnapshots implements Closeable {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+  private static final int MAX_PINNED = 256;
 
   private final ConcurrentMap<String, SourceSnapshot> pinned = new ConcurrentHashMap<>();
 
   SourceSnapshot pin(SolrCore core, Duration lease) throws IOException {
+    if (pinned.size() >= MAX_PINNED) {
+      throw new SolrException(
+          ErrorCode.SERVICE_UNAVAILABLE, "Too many pinned reindex snapshots on this node");
+    }
     SourceSnapshot snapshot = SourceSnapshot.pin(UUID.randomUUID().toString(), core, lease);
     pinned.put(snapshot.id(), snapshot);
     return snapshot;
   }
 
   @SuppressWarnings("ReferenceEquality")
-  SourceSnapshot require(String id, SolrCore core) {
+  <T> T use(String id, SolrCore core, SnapshotWork<T> work) throws IOException {
     SourceSnapshot snapshot = pinned.get(id);
-    if (snapshot == null || snapshot.core() != core) {
+    if (snapshot == null || snapshot.core() != core || !snapshot.acquire()) {
       throw new SolrException(
-          ErrorCode.CONFLICT, "Snapshot " + id + " is not pinned on core " + core.getName());
+          ErrorCode.CONFLICT,
+          "Snapshot "
+              + id
+              + " is not pinned on core "
+              + core.getName()
+              + " (expired, released, or the core was reloaded)");
     }
-    snapshot.touch();
-    return snapshot;
+    try {
+      return work.apply(snapshot);
+    } finally {
+      snapshot.release();
+    }
   }
 
   void release(String id) {
     SourceSnapshot snapshot = pinned.remove(id);
     if (snapshot != null) {
-      closeQuietly(snapshot);
+      releaseQuietly(snapshot);
     }
   }
 
   void expire() {
     Instant now = Instant.now();
-    List<String> expired =
-        pinned.values().stream().filter(s -> s.expired(now)).map(SourceSnapshot::id).toList();
-    expired.forEach(
-        id -> {
-          log.warn("Releasing snapshot {} after its lease expired", id);
-          release(id);
-        });
+    pinned.values().stream()
+        .filter(snapshot -> snapshot.expired(now))
+        .map(SourceSnapshot::id)
+        .toList()
+        .forEach(
+            id -> {
+              log.warn("Releasing reindex snapshot {} after its lease expired", id);
+              release(id);
+            });
   }
 
   @SuppressWarnings("ReferenceEquality")
@@ -70,11 +85,16 @@ final class SourceSnapshots implements Closeable {
     List.copyOf(pinned.keySet()).forEach(this::release);
   }
 
-  private static void closeQuietly(SourceSnapshot snapshot) {
+  private static void releaseQuietly(SourceSnapshot snapshot) {
     try {
-      snapshot.close();
+      snapshot.release();
     } catch (IOException | RuntimeException e) {
-      log.warn("Failed to release snapshot {}", snapshot.id(), e);
+      log.warn("Failed to release reindex snapshot {}", snapshot.id(), e);
     }
+  }
+
+  @FunctionalInterface
+  interface SnapshotWork<T> {
+    T apply(SourceSnapshot snapshot) throws IOException;
   }
 }
