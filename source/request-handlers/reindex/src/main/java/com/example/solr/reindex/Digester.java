@@ -9,6 +9,9 @@ import java.util.Date;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 import lombok.RequiredArgsConstructor;
 import org.apache.lucene.index.LeafReaderContext;
@@ -30,8 +33,9 @@ import org.apache.solr.search.SyntaxError;
 final class Digester {
 
   private final SolrIndexSearcher searcher;
-  private final Comparison comparison;
+  private final Predicate<String> compared;
   private final List<ValueSource> newer;
+  private final Set<String> hashed = new TreeSet<>();
 
   record Digest(long hash, List<Double> newer, long version) {
 
@@ -48,11 +52,19 @@ final class Digester {
     }
   }
 
-  static Digester of(SolrIndexSearcher searcher, Comparison comparison, SolrQueryRequest request) {
+  static Digester of(
+      SolrIndexSearcher searcher,
+      Predicate<String> compared,
+      List<String> newer,
+      SolrQueryRequest request) {
     return new Digester(
         searcher,
-        comparison,
-        comparison.newer().stream().map(expression -> valueSource(expression, request)).toList());
+        compared,
+        newer.stream().map(expression -> valueSource(expression, request)).toList());
+  }
+
+  Set<String> hashedFields() {
+    return Set.copyOf(hashed);
   }
 
   List<Digest> digest(List<Integer> docs) throws IOException {
@@ -76,10 +88,11 @@ final class Digester {
     String key = searcher.getSchema().getUniqueKeyField().getName();
     StringBuilder canonical = new StringBuilder();
     document.getFieldNames().stream()
-        .filter(name -> !name.equals(key) && comparison.compares(name))
+        .filter(name -> !name.equals(key) && compared.test(name))
         .sorted()
         .forEach(
             name -> {
+              hashed.add(name);
               canonical.append(name).append('\u0000');
               document
                   .getFieldValues(name)
@@ -94,6 +107,9 @@ final class Digester {
   private static String canonical(Object value) {
     return switch (value) {
       case Date date -> Long.toString(date.toInstant().toEpochMilli());
+      case Float number -> Double.toString(number.doubleValue());
+      case Double number -> Double.toString(number);
+      case Number number -> Long.toString(number.longValue());
       case byte[] bytes -> Base64.getEncoder().encodeToString(bytes);
       default -> String.valueOf(value);
     };

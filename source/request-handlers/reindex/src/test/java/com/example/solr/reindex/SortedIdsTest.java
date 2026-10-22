@@ -84,7 +84,7 @@ class SortedIdsTest {
               List<IdVersion> page = all.subList(start, Math.min(start + 10, all.size()));
               boolean last = start + 10 >= all.size();
               return new IdPages.Page(
-                  page, last ? Optional.empty() : Optional.of(page.getLast().id()));
+                  page, List.of(), last ? Optional.empty() : Optional.of(page.getLast().id()));
             });
     List<IdVersion> seen = new ArrayList<>();
     paged.forEachRemaining(seen::add);
@@ -103,6 +103,7 @@ class SortedIdsTest {
               String[] page = pages.next();
               return new IdPages.Page(
                   Arrays.stream(page).map(id -> new IdVersion(id, 1)).toList(),
+                  List.of(),
                   pages.hasNext() ? Optional.of("cursor") : Optional.empty());
             });
     List<String> seen = new ArrayList<>();

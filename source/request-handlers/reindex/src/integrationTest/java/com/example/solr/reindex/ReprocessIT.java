@@ -84,7 +84,7 @@ class ReprocessIT {
     String target = "fresh";
     b.create(target, 2, 2);
 
-    Map<String, Object> status = b.run(target, remote());
+    Map<String, Object> status = b.run(target, remote("rebuildReplicas", "true"));
 
     assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
     assertThat(

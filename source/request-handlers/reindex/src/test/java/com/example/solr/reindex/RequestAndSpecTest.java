@@ -84,7 +84,7 @@ class RequestAndSpecTest {
     assertThat(request.mode()).isEqualTo(Mode.REPAIR);
     assertThat(request.comparison().ignored()).containsExactly("indexed_at", "ts");
     assertThat(request.comparison().newer()).containsExactly("field(event_ts)", "max(seq_l,0)");
-    assertThat(request.rebuildReplicas()).isTrue();
+    assertThat(request.rebuildReplicas()).isFalse();
     assertThat(ReindexRequest.fromMap(request.toMap(), REGISTRY)).isEqualTo(request);
     assertThatThrownBy(() -> parse("mode", "repair")).hasMessageContaining("repair needs a source");
   }

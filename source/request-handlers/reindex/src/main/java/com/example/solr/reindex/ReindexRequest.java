@@ -124,7 +124,7 @@ record ReindexRequest(
                 .toList(),
             params.getBool(ALLOW_LOSSY, false),
             Comparison.parse(params),
-            params.getBool(REBUILD_REPLICAS, true),
+            params.getBool(REBUILD_REPLICAS, false),
             System.currentTimeMillis());
     require(
         !(request.inPlace(targetCollection) && request.mode != Mode.REPROCESS),

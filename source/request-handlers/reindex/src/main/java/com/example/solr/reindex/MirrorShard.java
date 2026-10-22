@@ -81,7 +81,7 @@ final class MirrorShard {
   private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
   private static final String STAGING = "reindex-staging-";
   private static final int MAX_TRANSFERS = 32;
-  private static final double LINK_FRACTION = 0.1;
+  private static final double LINK_FRACTION = 0.5;
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -374,8 +374,9 @@ final class MirrorShard {
             infos.asList().stream()
                 .filter(info -> stage.selection(info).isPresent())
                 .collect(Collectors.partitioningBy(stage::linkable));
-        SegmentInfos committed = commitOnly(directory, infos, byLinking.get(false), infos);
+        SegmentInfos committed = infos;
         if (!byLinking.get(false).isEmpty()) {
+          committed = commitOnly(directory, infos, byLinking.get(false), infos);
           DirectoryReader reader = DirectoryReader.open(directory);
           resources.add(reader);
           merged.addAll(stage.filter(reader));

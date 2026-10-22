@@ -31,7 +31,13 @@ final class Preflight {
     if (request.mode() == Mode.REPAIR) {
       RefCounted<SolrIndexSearcher> searcher = core.getSearcher();
       try (CoreRequest parser = new CoreRequest(core, new ModifiableSolrParams(), searcher.get())) {
-        parser.call(() -> Digester.of(searcher.get(), request.comparison(), parser));
+        parser.call(
+            () ->
+                Digester.of(
+                    searcher.get(),
+                    request.comparison()::compares,
+                    request.comparison().newer(),
+                    parser));
       } finally {
         searcher.decref();
       }

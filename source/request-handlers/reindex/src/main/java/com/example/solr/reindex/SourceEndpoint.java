@@ -149,9 +149,18 @@ final class SourceEndpoint {
                     scope::leafBits,
                     Optional.ofNullable(params.get(Wire.AFTER)),
                     Math.max(1, Math.min(MAX_PAGE_DOCS, params.getInt(Wire.MAX, 1000))));
-            List<Digester.Digest> digests =
-                Digester.of(snapshot.searcher(), Comparison.parse(params), request)
-                    .digest(page.docs());
+            Comparison comparison = Comparison.parse(params);
+            Digester digester =
+                Digester.of(
+                    snapshot.searcher(),
+                    comparison.comparing(
+                        Optional.ofNullable(params.getParams(Wire.SKIPPED))
+                            .map(List::of)
+                            .orElse(List.of())),
+                    comparison.newer(),
+                    request);
+            List<Digester.Digest> digests = digester.digest(page.docs());
+            rsp.add(Wire.FIELDS, List.copyOf(digester.hashedFields()));
             rsp.add(Wire.IDS, page.ids().stream().map(IdVersion::id).toList());
             rsp.add(Wire.HASHES, digests.stream().map(Digester.Digest::hash).toList());
             rsp.add(

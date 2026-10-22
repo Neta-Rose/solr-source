@@ -31,6 +31,8 @@ final class Wire {
   static final String VERSIONS = "versions";
   static final String HASHES = "hashes";
   static final String NEWER = "newer";
+  static final String FIELDS = "fields";
+  static final String SKIPPED = "skipped";
   static final String BYTES = "bytes";
   static final String STATE = "state";
   static final String RESULT = "result";

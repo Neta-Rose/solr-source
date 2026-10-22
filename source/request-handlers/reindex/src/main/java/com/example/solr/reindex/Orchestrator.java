@@ -17,11 +17,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.apache.solr.client.solrj.request.CollectionAdminRequest;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.ClusterState;
 import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
+import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 import org.slf4j.Logger;
@@ -211,24 +213,20 @@ final class Orchestrator implements Runnable {
       return summarize(
           fanOut("diff", leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), marks)));
     }
-    if (request().rebuildReplicas() && marks.values().stream().allMatch(Mark::empty)) {
-      dropFollowers();
-    }
-    Map<String, Object> verified;
-    try {
-      fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), marks));
-      settle();
-      commitSource();
-      Map<String, SnapshotRef> after = pin(current);
-      commitTarget();
-      fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
-      commitTarget();
-      verified =
-          summarize(
-              fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
-    } finally {
-      restoreFollowers();
-    }
+    Map<String, Object> verified =
+        withoutFollowers(
+            request().rebuildReplicas() && marks.values().stream().allMatch(Mark::empty),
+            () -> {
+              fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), marks));
+              settle();
+              commitSource();
+              Map<String, SnapshotRef> after = pin(current);
+              commitTarget();
+              fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
+              commitTarget();
+              return summarize(
+                  fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
+            });
     awaitHealthyReplicas();
     return verified;
   }
@@ -248,67 +246,92 @@ final class Orchestrator implements Runnable {
     return result;
   }
 
+  @SuppressWarnings("try")
+  private <T> T withoutFollowers(boolean drop, Supplier<T> work) {
+    try (Restoring restoring = this::restoreFollowers) {
+      if (drop) {
+        dropFollowers();
+      }
+      return work.get();
+    }
+  }
+
+  @FunctionalInterface
+  private interface Restoring extends AutoCloseable {
+    @Override
+    void close();
+  }
+
   private void dropFollowers() {
     record.phase("drop-followers");
-    List<Map<String, Object>> dropped =
-        followers()
-            .map(
-                follower ->
-                    Map.<String, Object>of(
-                        "shard", follower.getShard(),
-                        "node", follower.getNodeName(),
-                        "type", follower.getType().name(),
-                        "replica", follower.getName()))
-            .toList();
-    record.dropped(dropped);
-    save(true);
-    dropped.forEach(
-        follower ->
-            collections(
-                "DELETEREPLICA",
-                "shard",
-                follower.get("shard"),
-                "replica",
-                follower.get("replica")));
+    followers()
+        .toList()
+        .forEach(
+            follower -> {
+              record.dropped(
+                  Stream.concat(
+                          record.dropped().stream(),
+                          Stream.of(
+                              Map.<String, Object>of(
+                                  "shard", follower.getShard(),
+                                  "node", follower.getNodeName(),
+                                  "type", follower.getType().name(),
+                                  "replica", follower.getName())))
+                      .toList());
+              save(true);
+              admin(
+                  CollectionAdminRequest.deleteReplica(
+                      record.collection(), follower.getShard(), follower.getName()));
+            });
   }
 
   private void restoreFollowers() {
-    List<Map<String, Object>> dropped = record.dropped();
-    if (dropped.isEmpty()) {
+    if (record.dropped().isEmpty()) {
       return;
     }
     record.phase("restore-followers");
-    dropped.forEach(
-        follower ->
-            collections(
-                "ADDREPLICA",
-                "shard",
-                follower.get("shard"),
-                "node",
-                follower.get("node"),
-                "type",
-                follower.get("type")));
-    record.dropped(List.of());
-    save(true);
+    for (Map<String, Object> follower : record.dropped()) {
+      String shard = (String) follower.get("shard");
+      if (targetState
+              .get()
+              .getCollection(record.collection())
+              .getSlice(shard)
+              .getReplica((String) follower.get("replica"))
+          == null) {
+        admin(
+            CollectionAdminRequest.addReplicaToShard(
+                    record.collection(), shard, Replica.Type.valueOf((String) follower.get("type")))
+                .setNode((String) follower.get("node")));
+      }
+      record.dropped(record.dropped().stream().filter(entry -> !entry.equals(follower)).toList());
+      save(true);
+    }
   }
 
-  private void resyncFollowers() {
+  private void resyncFollowers(List<Assignment> installs) {
     record.phase("resync");
-    targetState
-        .get()
-        .getCollection(record.collection())
-        .getActiveSlices()
-        .forEach(
-            slice ->
-                services.resync(
-                    record.collection(),
-                    slice.getName(),
-                    slice.getLeader().getName(),
-                    slice.getReplicas().stream()
-                        .filter(replica -> !replica.equals(slice.getLeader()))
-                        .filter(replica -> replica.getType() != Replica.Type.PULL)
-                        .map(Replica::getName)
-                        .collect(Collectors.toSet())));
+    DocCollection collection = targetState.get().getCollection(record.collection());
+    installs.forEach(
+        install -> {
+          Slice slice = collection.getSlice(install.shard());
+          Replica leader = slice.getLeader();
+          if (leader == null || !leader.getCoreName().equals(install.core().core())) {
+            throw new SolrException(
+                ErrorCode.SERVICE_UNAVAILABLE,
+                "Leadership of "
+                    + install.shard()
+                    + " moved away from the core holding the mirror");
+          }
+          services.resync(
+              record.collection(),
+              slice.getName(),
+              leader.getName(),
+              slice.getReplicas().stream()
+                  .filter(replica -> !replica.equals(leader))
+                  .filter(replica -> replica.getType() != Replica.Type.PULL)
+                  .map(Replica::getName)
+                  .collect(Collectors.toSet()));
+        });
   }
 
   private Stream<Replica> followers() {
@@ -401,6 +424,7 @@ final class Orchestrator implements Runnable {
         writable = discard(installs);
         throw installed.failure();
       }
+      resyncFollowers(installs);
       record.installs(List.of());
       save(true);
       Round cleanup = round("cleanup", phase(installs, PhaseSpec.Phase.MIRROR_COMMIT), false);
@@ -412,7 +436,6 @@ final class Orchestrator implements Runnable {
       }
       restoreWrites();
       writable = false;
-      resyncFollowers();
       awaitHealthyReplicas();
       return summarize(installed.succeeded());
     } finally {
@@ -476,7 +499,7 @@ final class Orchestrator implements Runnable {
                   new Mark(
                       ((Number) result.get("mark")).longValue(),
                       (String) result.get("baseline"),
-                      ((Number) result.get("documents")).longValue() == 0);
+                      ((Number) result.getOrDefault("documents", 1)).longValue() == 0);
               pinned.add(new Pinned(target, assignment.core(), mark.baseline()));
               marks.put(assignment.shard(), mark);
             });
@@ -793,22 +816,17 @@ final class Orchestrator implements Runnable {
   }
 
   private void setReadOnly(boolean readOnly) {
-    collections("MODIFYCOLLECTION", "readOnly", readOnly);
+    admin(
+        CollectionAdminRequest.modifyCollection(record.collection(), Map.of("readOnly", readOnly)));
   }
 
-  private void collections(String action, Object... pairs) {
-    ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("action", action);
-    params.set("collection", record.collection());
-    for (int i = 0; i < pairs.length; i += 2) {
-      params.set((String) pairs[i], String.valueOf(pairs[i + 1]));
-    }
+  private void admin(CollectionAdminRequest<?> request) {
     String baseUrl =
         replicasOf(targetState.get().getCollection(record.collection()))
             .findFirst()
             .orElseThrow()
             .getBaseUrl();
-    target.admin(baseUrl, "/admin/collections", params);
+    target.admin(baseUrl, "/admin/collections", new ModifiableSolrParams(request.getParams()));
   }
 
   private void settle() {

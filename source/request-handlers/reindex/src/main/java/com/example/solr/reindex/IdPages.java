@@ -88,12 +88,7 @@ final class IdPages {
     return page;
   }
 
-  record Page(List<IdVersion> ids, List<Integer> docs, Optional<String> next) {
-
-    Page(List<IdVersion> ids, Optional<String> next) {
-      this(ids, List.of(), next);
-    }
-  }
+  record Page(List<IdVersion> ids, List<Integer> docs, Optional<String> next) {}
 
   private record Hit(String id, LeafReaderContext leaf, int doc) {}
 

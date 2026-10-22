@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -22,7 +23,8 @@ final class SourceClient {
   private final Rpc source;
   private final Executor io;
 
-  record DigestPage(List<String> ids, List<Digester.Digest> digests, Optional<String> next) {}
+  record DigestPage(
+      List<String> ids, List<Digester.Digest> digests, Set<String> fields, Optional<String> next) {}
 
   Iterator<IdVersion> ids(Map<String, SnapshotRef> snapshotsBySlice, int pageSize) {
     if (snapshotsBySlice.isEmpty()) {
@@ -59,7 +61,10 @@ final class SourceClient {
                     new Digester.Digest(
                         hashes.get(i), newer.subList(i * arity, (i + 1) * arity), 0))
             .toList();
-    return new DigestPage(ids, digests, Optional.ofNullable((String) response.get(Wire.NEXT)));
+    @SuppressWarnings("unchecked")
+    List<String> fields = (List<String>) response.get(Wire.FIELDS);
+    return new DigestPage(
+        ids, digests, Set.copyOf(fields), Optional.ofNullable((String) response.get(Wire.NEXT)));
   }
 
   Set<String> existing(Collection<String> ids, Map<String, SnapshotRef> authority) {
@@ -134,10 +139,14 @@ final class SourceClient {
     @SuppressWarnings("unchecked")
     List<IdVersion> page =
         IdVersion.decode((List<String>) encoded.get(0), (List<Long>) encoded.get(1));
-    return new IdPages.Page(page, Optional.ofNullable((String) response.get(Wire.NEXT)));
+    return new IdPages.Page(page, List.of(), Optional.ofNullable((String) response.get(Wire.NEXT)));
   }
 
   private List<SnapshotRef> relevant(Map<String, SnapshotRef> bySlice) {
-    return spec.parts().stream().map(part -> bySlice.get(part.slice())).distinct().toList();
+    return spec.parts().stream()
+        .map(part -> bySlice.get(part.slice()))
+        .filter(Objects::nonNull)
+        .distinct()
+        .toList();
   }
 }

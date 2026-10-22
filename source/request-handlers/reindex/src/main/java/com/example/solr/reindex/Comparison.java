@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.SolrParams;
 
@@ -31,6 +32,10 @@ record Comparison(List<String> fields, List<String> ignored, List<String> newer)
 
   boolean compares(String field) {
     return (fields.isEmpty() || fields.contains(field)) && !ignored.contains(field);
+  }
+
+  Predicate<String> comparing(List<String> skipped) {
+    return field -> compares(field) && !skipped.contains(field);
   }
 
   ModifiableSolrParams writeTo(ModifiableSolrParams params) {

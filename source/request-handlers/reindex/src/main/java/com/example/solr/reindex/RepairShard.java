@@ -46,7 +46,7 @@ final class RepairShard {
       do {
         cancellation.throwIfCancelled();
         SourceClient.DigestPage page = sources.digests(snapshot, spec.scope(part), cursor, PAGE);
-        repair(page);
+        repair(page, Map.of(part.slice(), snapshot));
         cursor = page.next();
       } while (cursor.isPresent());
     }
@@ -58,8 +58,9 @@ final class RepairShard {
     return result;
   }
 
-  private void repair(SourceClient.DigestPage page) throws IOException {
-    Map<String, Digester.Digest> target = targetDigests(page.ids());
+  private void repair(SourceClient.DigestPage page, Map<String, SnapshotRef> authority)
+      throws IOException {
+    Map<String, Digester.Digest> target = targetDigests(page);
     List<IdVersion> stale = new ArrayList<>();
     for (int i = 0; i < page.ids().size(); i++) {
       String id = page.ids().get(i);
@@ -79,11 +80,11 @@ final class RepairShard {
       }
     }
     if (!stale.isEmpty() && !spec.request().dryRun()) {
-      write(stale);
+      write(stale, authority);
     }
   }
 
-  private Map<String, Digester.Digest> targetDigests(List<String> ids) {
+  private Map<String, Digester.Digest> targetDigests(SourceClient.DigestPage page) {
     RefCounted<SolrIndexSearcher> searcher = core.getRealtimeSearcher();
     try (CoreRequest request = new CoreRequest(core, new ModifiableSolrParams(), searcher.get())) {
       return request.call(
@@ -92,7 +93,7 @@ final class RepairShard {
             String key = schema.getUniqueKeyField().getName();
             List<String> found = new ArrayList<>();
             List<Integer> docs = new ArrayList<>();
-            for (String id : ids) {
+            for (String id : page.ids()) {
               int doc = searcher.get().getFirstMatch(new Term(key, schema.indexableUniqueKey(id)));
               if (doc >= 0) {
                 found.add(id);
@@ -100,7 +101,12 @@ final class RepairShard {
               }
             }
             List<Digester.Digest> digests =
-                Digester.of(searcher.get(), spec.request().comparison(), request).digest(docs);
+                Digester.of(
+                        searcher.get(),
+                        page.fields()::contains,
+                        spec.request().comparison().newer(),
+                        request)
+                    .digest(docs);
             Map<String, Digester.Digest> byId = new HashMap<>();
             for (int i = 0; i < found.size(); i++) {
               byId.put(found.get(i), digests.get(i));
@@ -112,12 +118,12 @@ final class RepairShard {
     }
   }
 
-  private void write(List<IdVersion> stale) throws IOException {
+  private void write(List<IdVersion> stale, Map<String, SnapshotRef> authority) throws IOException {
     Map<String, Long> expected = new HashMap<>();
     stale.forEach(entry -> expected.put(entry.id(), entry.version()));
     String key = core.getLatestSchema().getUniqueKeyField().getName();
     List<SolrInputDocument> documents =
-        sources.fetch(stale.stream().map(IdVersion::id).toList(), spec.before());
+        sources.fetch(stale.stream().map(IdVersion::id).toList(), authority);
     progress.fetched.add(documents.size());
     progress.record(
         writer.upsertExact(
