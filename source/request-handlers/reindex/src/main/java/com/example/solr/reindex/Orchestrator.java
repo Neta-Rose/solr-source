@@ -78,13 +78,13 @@ final class Orchestrator implements Runnable {
         Boolean.TRUE.equals(sourceInfo.get("versionDocValues")),
         "The source _version_ field needs docValues");
     if (request().mode() == Mode.MIRROR) {
-      Map<String, Object> targetInfo = describe(target, current.targets().getFirst().leader());
+      Map<String, Object> targetInfo = describe(target, current.targets().get(0).leader());
+      require(
+          Objects.equals(sourceInfo.get("luceneMajor"), targetInfo.get("luceneMajor")),
+          "mirror needs the same Lucene major version on source and target; use mode=reprocess");
       require(
           Objects.equals(sourceInfo.get("schemaHash"), targetInfo.get("schemaHash")),
           "mirror needs identical schemas on source and target");
-      require(
-          Objects.equals(sourceInfo.get("luceneMajor"), targetInfo.get("luceneMajor")),
-          "mirror needs the same Lucene major version on source and target");
       DocCollection collection = targetState.get().getCollection(record.collection());
       Set<String> live = targetState.get().getLiveNodes();
       require(

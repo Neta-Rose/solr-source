@@ -19,15 +19,16 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 import org.apache.solr.client.solrj.SolrClient;
 import org.apache.solr.client.solrj.SolrRequest;
-import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
+import org.apache.solr.client.solrj.request.QueryRequest;
 import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.cloud.MiniSolrCloudCluster;
 import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.SolrDocumentList;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.DocCollection;
+import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
@@ -210,10 +211,7 @@ final class Cluster {
         params.set("q", "*:*");
         params.set("rows", 0);
         params.set("distrib", false);
-        long found;
-        try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
-          found = client.query(replica.getCoreName(), params).getResults().getNumFound();
-        }
+        long found = queryCore(replica, params).getResults().getNumFound();
         if (perShard < 0) {
           perShard = found;
         }
@@ -236,6 +234,13 @@ final class Cluster {
         }
         Thread.sleep(200);
       }
+    }
+  }
+
+  static QueryResponse queryCore(Replica replica, ModifiableSolrParams params) throws Exception {
+    try (var client = Platform.httpClient().build()) {
+      return new QueryRequest(params)
+          .processWithBaseUrl(client, replica.getBaseUrl(), replica.getCoreName());
     }
   }
 

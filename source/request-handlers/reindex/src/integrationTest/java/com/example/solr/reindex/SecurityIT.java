@@ -8,13 +8,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import org.apache.solr.client.solrj.RemoteSolrException;
 import org.apache.solr.client.solrj.SolrRequest;
-import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
 import org.apache.solr.client.solrj.request.UpdateRequest;
 import org.apache.solr.cloud.MiniSolrCloudCluster;
+import org.apache.solr.common.SolrException;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.common.util.Utils;
@@ -93,17 +92,13 @@ class SecurityIT {
   void aWriterCannotCopyAnotherCollectionOrReachInternalCommands() {
     assertThatThrownBy(
             () -> reindex(WRITER, "guarded", "command", "start", "source.collection", "other"))
-        .isInstanceOfSatisfying(
-            RemoteSolrException.class, e -> assertThat(e.code()).isEqualTo(403));
+        .isInstanceOfSatisfying(SolrException.class, e -> assertThat(e.code()).isEqualTo(403));
     assertThatThrownBy(() -> reindex(WRITER, "guarded", "command", "target.run", "spec", "{}"))
-        .isInstanceOfSatisfying(
-            RemoteSolrException.class, e -> assertThat(e.code()).isEqualTo(403));
+        .isInstanceOfSatisfying(SolrException.class, e -> assertThat(e.code()).isEqualTo(403));
     assertThatThrownBy(() -> reindex(WRITER, "guarded", "command", "source.file", "snapshot", "x"))
-        .isInstanceOfSatisfying(
-            RemoteSolrException.class, e -> assertThat(e.code()).isEqualTo(403));
+        .isInstanceOfSatisfying(SolrException.class, e -> assertThat(e.code()).isEqualTo(403));
     assertThatThrownBy(() -> reindex(WRITER, "guarded", "command", "start", "mode", "mirror"))
-        .isInstanceOfSatisfying(
-            RemoteSolrException.class, e -> assertThat(e.code()).isEqualTo(403));
+        .isInstanceOfSatisfying(SolrException.class, e -> assertThat(e.code()).isEqualTo(403));
   }
 
   @Test
@@ -125,9 +120,9 @@ class SecurityIT {
         new GenericSolrRequest(SolrRequest.METHOD.POST, "/reindex", params)
             .setRequiresCollection(true);
     request.setBasicAuthCredentials(user, PASSWORD);
-    String baseUrl = cluster.getJettySolrRunners().getFirst().getBaseUrl().toString();
-    try (HttpJettySolrClient client = new HttpJettySolrClient.Builder(baseUrl).build()) {
-      return client.request(request, collection);
+    String baseUrl = cluster.getJettySolrRunners().get(0).getBaseUrl().toString();
+    try (var client = Platform.httpClient().build()) {
+      return client.requestWithBaseUrl(baseUrl, request, collection);
     }
   }
 

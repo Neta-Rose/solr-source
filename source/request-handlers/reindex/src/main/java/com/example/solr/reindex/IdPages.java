@@ -58,7 +58,9 @@ final class IdPages {
     return new Page(
         page,
         hits.stream().map(hit -> hit.leaf().docBase + hit.doc()).toList(),
-        exhausted || page.isEmpty() ? Optional.empty() : Optional.of(page.getLast().id()));
+        exhausted || page.isEmpty()
+            ? Optional.empty()
+            : Optional.of(page.get(page.size() - 1).id()));
   }
 
   private static List<IdVersion> withVersions(List<Hit> hits) throws IOException {

@@ -3,14 +3,15 @@ package com.example.solr.reindex;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
+import org.apache.solr.client.solrj.cloud.AlreadyExistsException;
+import org.apache.solr.client.solrj.cloud.DistribStateManager;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
-import org.apache.solr.common.cloud.SolrZkClient;
 import org.apache.solr.common.util.Utils;
 import org.apache.zookeeper.CreateMode;
-import org.apache.zookeeper.KeeperException;
 
 @RequiredArgsConstructor
 final class JobStore {
@@ -19,28 +20,32 @@ final class JobStore {
 
   private static final String ROOT = "/reindex";
 
-  private final SolrZkClient zk;
+  private final DistribStateManager zk;
 
   void claim(String collection, String job, Map<String, Object> record) {
     zookeeper(
         () -> {
-          if (!zk.exists(base(collection))) {
-            zk.makePath(base(collection), false);
+          if (!zk.hasData(base(collection))) {
+            try {
+              zk.makePath(base(collection));
+            } catch (AlreadyExistsException ignored) {
+              // created concurrently
+            }
           }
           try {
-            zk.create(
+            zk.createData(
                 owner(collection), job.getBytes(StandardCharsets.UTF_8), CreateMode.EPHEMERAL);
-          } catch (KeeperException.NodeExistsException e) {
+          } catch (AlreadyExistsException e) {
             throw new SolrException(
                 ErrorCode.CONFLICT, "A reindex job is already running on " + collection);
           }
           try {
-            if (zk.exists(abort(collection))) {
-              zk.delete(abort(collection), -1);
+            if (zk.hasData(abort(collection))) {
+              zk.removeData(abort(collection), -1);
             }
             zk.setData(base(collection), Utils.toJSON(record), -1);
-          } catch (KeeperException | RuntimeException e) {
-            zk.delete(owner(collection), -1);
+          } catch (Exception e) {
+            zk.removeData(owner(collection), -1);
             throw e;
           }
           return null;
@@ -61,7 +66,7 @@ final class JobStore {
     zookeeper(
         () -> {
           if (owns(collection, job)) {
-            zk.delete(owner(collection), -1);
+            zk.removeData(owner(collection), -1);
           }
           return null;
         });
@@ -70,10 +75,10 @@ final class JobStore {
   Optional<Map<String, Object>> load(String collection) {
     return zookeeper(
         () -> {
-          if (!zk.exists(base(collection))) {
+          if (!zk.hasData(base(collection))) {
             return Optional.empty();
           }
-          byte[] data = zk.getData(base(collection), null, null);
+          byte[] data = zk.getData(base(collection)).getData();
           if (data == null || data.length == 0) {
             return Optional.empty();
           }
@@ -97,11 +102,11 @@ final class JobStore {
             return false;
           }
           try {
-            zk.create(
+            zk.createData(
                 abort(collection),
                 job.get().getBytes(StandardCharsets.UTF_8),
                 CreateMode.PERSISTENT);
-          } catch (KeeperException.NodeExistsException e) {
+          } catch (AlreadyExistsException e) {
             zk.setData(abort(collection), job.get().getBytes(StandardCharsets.UTF_8), -1);
           }
           return true;
@@ -112,14 +117,12 @@ final class JobStore {
     return zookeeper(
         () -> {
           String path = "/collections/" + collection + "/terms/" + shard;
-          if (!zk.exists(path)) {
+          if (!zk.hasData(path)) {
             return Map.of();
           }
-          @SuppressWarnings("unchecked")
-          Map<String, Object> raw =
-              (Map<String, Object>) Utils.fromJSON(zk.getData(path, null, null));
           Map<String, Long> terms = new LinkedHashMap<>();
-          raw.forEach((replica, term) -> terms.put(replica, ((Number) term).longValue()));
+          zk.getJson(path)
+              .forEach((replica, term) -> terms.put(replica, ((Number) term).longValue()));
           return terms;
         });
   }
@@ -136,26 +139,24 @@ final class JobStore {
     return zookeeper(() -> owns(collection, job) && !abortRequested(collection, job));
   }
 
-  private boolean abortRequested(String collection, String job)
-      throws KeeperException, InterruptedException {
+  private boolean abortRequested(String collection, String job) throws Exception {
     try {
       return job.equals(
-          new String(zk.getData(abort(collection), null, null), StandardCharsets.UTF_8));
-    } catch (KeeperException.NoNodeException e) {
+          new String(zk.getData(abort(collection)).getData(), StandardCharsets.UTF_8));
+    } catch (NoSuchElementException e) {
       return false;
     }
   }
 
-  private boolean owns(String collection, String job) throws KeeperException, InterruptedException {
+  private boolean owns(String collection, String job) throws Exception {
     return runningJob(collection).filter(job::equals).isPresent();
   }
 
-  private Optional<String> runningJob(String collection)
-      throws KeeperException, InterruptedException {
+  private Optional<String> runningJob(String collection) throws Exception {
     try {
       return Optional.of(
-          new String(zk.getData(owner(collection), null, null), StandardCharsets.UTF_8));
-    } catch (KeeperException.NoNodeException e) {
+          new String(zk.getData(owner(collection)).getData(), StandardCharsets.UTF_8));
+    } catch (NoSuchElementException e) {
       return Optional.empty();
     }
   }
@@ -175,16 +176,18 @@ final class JobStore {
   private static <T> T zookeeper(ZkCall<T> call) {
     try {
       return call.run();
-    } catch (KeeperException e) {
-      throw new SolrException(ErrorCode.SERVER_ERROR, "ZooKeeper failure", e);
+    } catch (SolrException e) {
+      throw e;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new SolrException(ErrorCode.SERVER_ERROR, "Interrupted talking to ZooKeeper", e);
+    } catch (Exception e) {
+      throw new SolrException(ErrorCode.SERVER_ERROR, "ZooKeeper failure", e);
     }
   }
 
   @FunctionalInterface
   private interface ZkCall<T> {
-    T run() throws KeeperException, InterruptedException;
+    T run() throws Exception;
   }
 }

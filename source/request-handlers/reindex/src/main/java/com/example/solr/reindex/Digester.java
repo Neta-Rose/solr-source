@@ -105,14 +105,19 @@ final class Digester {
   }
 
   private static String canonical(Object value) {
-    return switch (value) {
-      case Date date -> Long.toString(date.toInstant().toEpochMilli());
-      case Float number -> Double.toString(number.doubleValue());
-      case Double number -> Double.toString(number);
-      case Number number -> Long.toString(number.longValue());
-      case byte[] bytes -> Base64.getEncoder().encodeToString(bytes);
-      default -> String.valueOf(value);
-    };
+    if (value instanceof Date date) {
+      return Long.toString(date.toInstant().toEpochMilli());
+    }
+    if (value instanceof Float || value instanceof Double) {
+      return Double.toString(((Number) value).doubleValue());
+    }
+    if (value instanceof Number number) {
+      return Long.toString(number.longValue());
+    }
+    if (value instanceof byte[] bytes) {
+      return Base64.getEncoder().encodeToString(bytes);
+    }
+    return String.valueOf(value);
   }
 
   private double[][] newerKeys(int[] ascending) throws IOException {

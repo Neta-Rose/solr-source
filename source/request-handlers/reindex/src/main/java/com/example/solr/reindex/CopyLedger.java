@@ -13,6 +13,7 @@ import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.stream.Stream;
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.store.BufferedChecksumIndexInput;
 import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
@@ -93,7 +94,7 @@ final class CopyLedger implements Closeable {
     Directory directory = FSDirectory.open(location(core, job));
     ChecksumIndexInput input = null;
     try {
-      input = directory.openChecksumInput(SORTED);
+      input = new BufferedChecksumIndexInput(directory.openInput(SORTED, IOContext.READONCE));
       return new Reader(directory, input);
     } catch (NoSuchFileException e) {
       IOUtils.closeWhileHandlingException(directory);

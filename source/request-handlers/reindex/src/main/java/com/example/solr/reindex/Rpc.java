@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import org.apache.solr.client.solrj.SolrRequest;
 import org.apache.solr.client.solrj.SolrServerException;
-import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
+import org.apache.solr.client.solrj.impl.HttpSolrClientBase;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
@@ -29,12 +29,12 @@ final class Rpc {
 
   private static final int ATTEMPTS = 4;
 
-  private final HttpJettySolrClient client;
+  private final HttpSolrClientBase client;
   private final Executor io;
   private final String handler;
   private final Runnable onUse;
 
-  Rpc(HttpJettySolrClient client, Executor io, String handler) {
+  Rpc(HttpSolrClientBase client, Executor io, String handler) {
     this(client, io, handler, () -> {});
   }
 

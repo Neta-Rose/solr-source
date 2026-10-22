@@ -12,7 +12,7 @@ final class Sleeps {
 
   static void sleep(Duration duration) {
     try {
-      Thread.sleep(duration);
+      Thread.sleep(duration.toMillis());
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new CancellationException("Interrupted");

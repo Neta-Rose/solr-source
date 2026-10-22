@@ -15,7 +15,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -361,14 +363,14 @@ final class MirrorShard {
             destination.toString(),
             DirectoryFactory.DirContext.DEFAULT,
             core.getSolrConfig().indexConfig.lockType);
-    List<Closeable> resources = new ArrayList<>();
+    Deque<Closeable> resources = new ArrayDeque<>();
     try (IndexWriter writer = new IndexWriter(new HardlinkCopyDirectoryWrapper(output), config)) {
       Map<String, FixedBitSet> trims = new HashMap<>();
       List<Directory> linked = new ArrayList<>();
       List<CodecReader> merged = new ArrayList<>();
       for (Staged stage : staged) {
         Directory directory = FSDirectory.open(stage.directory());
-        resources.add(directory);
+        resources.push(directory);
         SegmentInfos infos = SegmentInfos.readCommit(directory, stage.manifest().segmentsFile());
         Map<Boolean, List<SegmentCommitInfo>> byLinking =
             infos.asList().stream()
@@ -378,7 +380,7 @@ final class MirrorShard {
         if (!byLinking.get(false).isEmpty()) {
           committed = commitOnly(directory, infos, byLinking.get(false), infos);
           DirectoryReader reader = DirectoryReader.open(directory);
-          resources.add(reader);
+          resources.push(reader);
           merged.addAll(stage.filter(reader));
         }
         if (!byLinking.get(true).isEmpty()) {
@@ -400,7 +402,7 @@ final class MirrorShard {
       writer.setLiveCommitData(commitData().entrySet());
       writer.commit();
     } finally {
-      IOUtils.close(resources.reversed());
+      IOUtils.close(resources);
       factory.release(output);
     }
   }

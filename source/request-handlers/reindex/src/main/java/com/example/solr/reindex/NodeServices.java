@@ -17,10 +17,11 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import org.apache.solr.client.solrj.impl.HttpSolrClientBase;
 import org.apache.solr.client.solrj.impl.ZkClientClusterStateProvider;
-import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.common.cloud.ClusterState;
 import org.apache.solr.common.util.ExecutorUtil;
 import org.apache.solr.common.util.SolrNamedThreadFactory;
@@ -92,7 +93,7 @@ final class NodeServices implements Closeable {
   }
 
   JobStore jobStore() {
-    return new JobStore(container.getZkController().getZkClient());
+    return new JobStore(container.getZkController().getSolrCloudManager().getDistribStateManager());
   }
 
   Rpc local(String handler) {
@@ -120,18 +121,16 @@ final class NodeServices implements Closeable {
 
   void launch(String job, Runnable work) {
     Thread thread =
-        Thread.ofPlatform()
-            .daemon(true)
-            .name("reindex-job-" + job)
-            .unstarted(
-                () -> {
-                  ExecutorUtil.setServerThreadFlag(true);
-                  try {
-                    work.run();
-                  } finally {
-                    jobs.remove(job);
-                  }
-                });
+        daemon(
+            "reindex-job-" + job,
+            () -> {
+              ExecutorUtil.setServerThreadFlag(true);
+              try {
+                work.run();
+              } finally {
+                jobs.remove(job);
+              }
+            });
     jobs.put(job, thread);
     thread.start();
   }
@@ -200,13 +199,20 @@ final class NodeServices implements Closeable {
   }
 
   private static ThreadFactory serverThreads(String prefix) {
-    ThreadFactory platform = Thread.ofPlatform().daemon(true).name(prefix, 0).factory();
+    AtomicInteger counter = new AtomicInteger();
     return task ->
-        platform.newThread(
+        daemon(
+            prefix + counter.getAndIncrement(),
             () -> {
               ExecutorUtil.setServerThreadFlag(true);
               task.run();
             });
+  }
+
+  private static Thread daemon(String name, Runnable task) {
+    Thread thread = new Thread(task, name);
+    thread.setDaemon(true);
+    return thread;
   }
 
   private static Runnable guard(Runnable task) {
@@ -221,7 +227,7 @@ final class NodeServices implements Closeable {
 
   private record RemoteSource(
       ZkClientClusterStateProvider provider,
-      HttpJettySolrClient client,
+      HttpSolrClientBase client,
       ExecutorService io,
       AtomicReference<Instant> used) {
 
@@ -238,8 +244,8 @@ final class NodeServices implements Closeable {
           new ZkClientClusterStateProvider(spec.zkServers(), spec.zkChroot().orElse(null));
       try {
         provider.connect();
-        HttpJettySolrClient.Builder builder =
-            new HttpJettySolrClient.Builder()
+        var builder =
+            Platform.httpClient()
                 .withConnectionTimeout(15, TimeUnit.SECONDS)
                 .withIdleTimeout(5, TimeUnit.MINUTES)
                 .withRequestTimeout(10, TimeUnit.MINUTES);

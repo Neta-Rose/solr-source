@@ -56,7 +56,7 @@ final class SortedIds {
 
   static Iterator<IdVersion> merge(List<Iterator<IdVersion>> streams) {
     if (streams.size() == 1) {
-      return streams.getFirst();
+      return streams.get(0);
     }
     PriorityQueue<Head> heads =
         new PriorityQueue<>(Comparator.comparing((Head h) -> h.current.id(), ORDER));

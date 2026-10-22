@@ -7,7 +7,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.stream.IntStream;
-import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.cloud.CompositeIdRouter;
 import org.apache.solr.common.cloud.DocCollection;
@@ -202,18 +201,15 @@ class MirrorIT {
       params.set("rows", 100_000);
       params.set("fl", "id");
       params.set("distrib", false);
-      try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
-        client
-            .query(replica.getCoreName(), params)
-            .getResults()
-            .forEach(
-                doc -> {
-                  String id = (String) doc.getFieldValue("id");
-                  assertThat(slice.getRange().includes(router.sliceHash(id, null, null, null)))
-                      .as("%s in %s", id, slice.getName())
-                      .isTrue();
-                });
-      }
+      Cluster.queryCore(replica, params)
+          .getResults()
+          .forEach(
+              doc -> {
+                String id = (String) doc.getFieldValue("id");
+                assertThat(slice.getRange().includes(router.sliceHash(id, null, null, null)))
+                    .as("%s in %s", id, slice.getName())
+                    .isTrue();
+              });
     }
   }
 }
