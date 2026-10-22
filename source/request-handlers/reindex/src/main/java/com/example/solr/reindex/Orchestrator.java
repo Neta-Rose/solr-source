@@ -424,7 +424,6 @@ final class Orchestrator implements Runnable {
         writable = discard(installs);
         throw installed.failure();
       }
-      resyncFollowers(installs);
       record.installs(List.of());
       save(true);
       Round cleanup = round("cleanup", phase(installs, PhaseSpec.Phase.MIRROR_COMMIT), false);
@@ -436,6 +435,7 @@ final class Orchestrator implements Runnable {
       }
       restoreWrites();
       writable = false;
+      resyncFollowers(installs);
       awaitHealthyReplicas();
       return summarize(installed.succeeded());
     } finally {

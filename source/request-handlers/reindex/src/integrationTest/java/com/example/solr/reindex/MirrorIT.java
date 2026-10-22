@@ -70,6 +70,7 @@ class MirrorIT {
                 .isEqualTo(original.get(id).getFieldValue("title")));
     assertThat(readOnly(target)).isFalse();
     b.assertReplicasHold(target, expected);
+    assertEveryReplicaTakesWrites(target, expected);
   }
 
   @Test
@@ -167,6 +168,12 @@ class MirrorIT {
     assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
     b.assertReplicasHold(target, SOURCE_DOCS - 100);
     assertThat(readOnly(target)).isFalse();
+    assertEveryReplicaTakesWrites(target, SOURCE_DOCS - 100);
+  }
+
+  private static void assertEveryReplicaTakesWrites(String target, long held) throws Exception {
+    b.index(target, Corpus.documents(SOURCE_DOCS, SOURCE_DOCS + 10));
+    b.assertReplicasHold(target, held + 10);
   }
 
   private Map<String, Object> mirror(String target, String... extra) throws Exception {
