@@ -16,6 +16,7 @@ enum Command {
   SOURCE_IDS("source.ids"),
   SOURCE_FETCH("source.fetch"),
   SOURCE_EXISTS("source.exists"),
+  SOURCE_DIGESTS("source.digests"),
   SOURCE_MANIFEST("source.manifest"),
   SOURCE_FILE("source.file"),
   SOURCE_RELEASE("source.release"),

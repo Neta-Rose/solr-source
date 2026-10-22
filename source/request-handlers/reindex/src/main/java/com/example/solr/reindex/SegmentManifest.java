@@ -49,11 +49,6 @@ record SegmentManifest(
     return new SegmentManifest(commit.getSegmentsFileName(), files, selections, total);
   }
 
-  boolean wholeCommit(int segmentCountInCommit) {
-    return segments.size() == segmentCountInCommit
-        && segments.stream().allMatch(s -> s.keep().isEmpty());
-  }
-
   Map<String, Object> toMap() {
     Map<String, Object> map = new LinkedHashMap<>();
     map.put("segmentsFile", segmentsFile);

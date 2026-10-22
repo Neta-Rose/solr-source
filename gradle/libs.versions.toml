@@ -10,15 +10,18 @@ googleJavaFormat = "1.35.0"
 errorprone = "2.50.0"
 jmh = "1.37"
 jakarta-servlet = "6.0.0"
+lombok = "1.18.42"
 
 [libraries]
 solr-core = { module = "org.apache.solr:solr-core", version.ref = "solr" }
 solr-solrj-jetty = { module = "org.apache.solr:solr-solrj-jetty", version.ref = "solr" }
 jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api", version.ref = "jakarta-servlet" }
 solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr" }
+lucene-misc = { module = "org.apache.lucene:lucene-misc", version.ref = "lucene" }
 lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+lombok = { module = "org.projectlombok:lombok", version.ref = "lombok" }
 jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
 asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
 errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }

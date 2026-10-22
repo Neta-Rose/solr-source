@@ -56,7 +56,9 @@ final class IdPages {
     boolean exhausted = queue.isEmpty();
     List<IdVersion> page = withVersions(hits);
     return new Page(
-        page, exhausted || page.isEmpty() ? Optional.empty() : Optional.of(page.getLast().id()));
+        page,
+        hits.stream().map(hit -> hit.leaf().docBase + hit.doc()).toList(),
+        exhausted || page.isEmpty() ? Optional.empty() : Optional.of(page.getLast().id()));
   }
 
   private static List<IdVersion> withVersions(List<Hit> hits) throws IOException {
@@ -86,7 +88,12 @@ final class IdPages {
     return page;
   }
 
-  record Page(List<IdVersion> ids, Optional<String> next) {}
+  record Page(List<IdVersion> ids, List<Integer> docs, Optional<String> next) {
+
+    Page(List<IdVersion> ids, Optional<String> next) {
+      this(ids, List.of(), next);
+    }
+  }
 
   private record Hit(String id, LeafReaderContext leaf, int doc) {}
 

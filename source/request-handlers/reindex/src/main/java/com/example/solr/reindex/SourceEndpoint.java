@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import lombok.RequiredArgsConstructor;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -24,6 +25,7 @@ import org.apache.solr.schema.StrField;
 import org.apache.solr.search.SolrIndexSearcher;
 import org.apache.solr.update.UpdateLog;
 
+@RequiredArgsConstructor
 final class SourceEndpoint {
 
   static final int PROTOCOL = 3;
@@ -32,10 +34,6 @@ final class SourceEndpoint {
   static final int MAX_CHUNK = 4 << 20;
 
   private final SourceSnapshots snapshots;
-
-  SourceEndpoint(SourceSnapshots snapshots) {
-    this.snapshots = snapshots;
-  }
 
   void handle(Command command, SolrCore core, SolrParams params, SolrQueryResponse rsp)
       throws IOException {
@@ -47,6 +45,7 @@ final class SourceEndpoint {
       case SOURCE_IDS -> use(core, params, s -> ids(s, params, rsp));
       case SOURCE_FETCH -> use(core, params, s -> fetch(s, params, rsp));
       case SOURCE_EXISTS -> exists(core, params, rsp);
+      case SOURCE_DIGESTS -> use(core, params, s -> digests(core, s, params, rsp));
       case SOURCE_MANIFEST ->
           use(
               core,
@@ -136,6 +135,31 @@ final class SourceEndpoint {
             Math.max(1, Math.min(MAX_PAGE_IDS, params.getInt(Wire.MAX, 10_000))));
     rsp.add(Wire.IDS, IdVersion.encode(page.ids()));
     page.next().ifPresent(next -> rsp.add(Wire.NEXT, next));
+  }
+
+  private void digests(
+      SolrCore core, SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp) {
+    Scope scope = snapshot.scope(scope(params));
+    try (CoreRequest request = new CoreRequest(core, params, snapshot.searcher())) {
+      request.call(
+          () -> {
+            IdPages.Page page =
+                IdPages.read(
+                    snapshot.searcher(),
+                    scope::leafBits,
+                    Optional.ofNullable(params.get(Wire.AFTER)),
+                    Math.max(1, Math.min(MAX_PAGE_DOCS, params.getInt(Wire.MAX, 1000))));
+            List<Digester.Digest> digests =
+                Digester.of(snapshot.searcher(), Comparison.parse(params), request)
+                    .digest(page.docs());
+            rsp.add(Wire.IDS, page.ids().stream().map(IdVersion::id).toList());
+            rsp.add(Wire.HASHES, digests.stream().map(Digester.Digest::hash).toList());
+            rsp.add(
+                Wire.NEWER, digests.stream().flatMap(digest -> digest.newer().stream()).toList());
+            page.next().ifPresent(next -> rsp.add(Wire.NEXT, next));
+            return null;
+          });
+    }
   }
 
   private void fetch(SourceSnapshot snapshot, SolrParams params, SolrQueryResponse rsp)

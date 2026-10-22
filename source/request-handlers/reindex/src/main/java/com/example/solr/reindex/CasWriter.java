@@ -136,6 +136,7 @@ final class CasWriter {
     document.setField(CommonParams.VERSION_FIELD, expectedVersion);
     AddUpdateCommand command = new AddUpdateCommand(request);
     command.solrDoc = document;
+    command.overwrite = expectedVersion >= 0;
     processor.processAdd(command);
     return command.getVersion();
   }

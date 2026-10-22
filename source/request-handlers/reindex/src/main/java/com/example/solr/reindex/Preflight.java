@@ -3,12 +3,15 @@ package com.example.solr.reindex;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.CommonParams;
+import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.core.SolrCore;
 import org.apache.solr.schema.SchemaField;
 import org.apache.solr.schema.StrField;
+import org.apache.solr.search.SolrIndexSearcher;
 import org.apache.solr.update.processor.DistributedUpdateProcessorFactory;
 import org.apache.solr.update.processor.NoOpDistributingUpdateProcessorFactory;
 import org.apache.solr.update.processor.UpdateRequestProcessorChain;
+import org.apache.solr.util.RefCounted;
 
 final class Preflight {
 
@@ -24,6 +27,14 @@ final class Preflight {
     }
     if (request.mode() == Mode.MIRROR) {
       return;
+    }
+    if (request.mode() == Mode.REPAIR) {
+      RefCounted<SolrIndexSearcher> searcher = core.getSearcher();
+      try (CoreRequest parser = new CoreRequest(core, new ModifiableSolrParams(), searcher.get())) {
+        parser.call(() -> Digester.of(searcher.get(), request.comparison(), parser));
+      } finally {
+        searcher.decref();
+      }
     }
     UpdateRequestProcessorChain chain = core.getUpdateProcessingChain(request.chain().orElse(null));
     if (chain == null) {

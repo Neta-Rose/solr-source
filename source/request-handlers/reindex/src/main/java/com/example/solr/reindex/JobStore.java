@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import lombok.RequiredArgsConstructor;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.SolrZkClient;
@@ -11,6 +12,7 @@ import org.apache.solr.common.util.Utils;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 
+@RequiredArgsConstructor
 final class JobStore {
 
   static final String LOST = "LOST";
@@ -18,10 +20,6 @@ final class JobStore {
   private static final String ROOT = "/reindex";
 
   private final SolrZkClient zk;
-
-  JobStore(SolrZkClient zk) {
-    this.zk = zk;
-  }
 
   void claim(String collection, String job, Map<String, Object> record) {
     zookeeper(

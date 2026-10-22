@@ -10,6 +10,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
+import lombok.RequiredArgsConstructor;
 import org.apache.solr.client.solrj.SolrRequest;
 import org.apache.solr.client.solrj.SolrServerException;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
@@ -21,6 +22,7 @@ import org.apache.solr.common.util.NamedList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+@RequiredArgsConstructor
 final class Rpc {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
@@ -34,13 +36,6 @@ final class Rpc {
 
   Rpc(HttpJettySolrClient client, Executor io, String handler) {
     this(client, io, handler, () -> {});
-  }
-
-  Rpc(HttpJettySolrClient client, Executor io, String handler, Runnable onUse) {
-    this.client = client;
-    this.io = io;
-    this.handler = handler;
-    this.onUse = onUse;
   }
 
   CompletableFuture<NamedList<Object>> call(

@@ -39,16 +39,6 @@ final class Pipeline {
     BlockingQueue<T> queue = new ArrayBlockingQueue<>(Math.max(1, consumers));
     Semaphore inFlight = new Semaphore(Math.max(2, consumers * 2));
     AtomicBoolean drained = new AtomicBoolean();
-    CompletableFuture<?>[] producers =
-        sources.stream()
-            .map(
-                source ->
-                    CompletableFuture.runAsync(
-                        guarded(() -> pump(source, queue, inFlight, cancellation), cancellation),
-                        producerExecutor))
-            .toArray(CompletableFuture[]::new);
-    CompletableFuture<Void> produced =
-        CompletableFuture.allOf(producers).whenComplete((ignored, error) -> drained.set(true));
     CompletableFuture<?>[] sinks =
         IntStream.range(0, consumers)
             .mapToObj(
@@ -59,6 +49,16 @@ final class Pipeline {
                             cancellation),
                         consumerExecutor))
             .toArray(CompletableFuture[]::new);
+    CompletableFuture<?>[] producers =
+        sources.stream()
+            .map(
+                source ->
+                    CompletableFuture.runAsync(
+                        guarded(() -> pump(source, queue, inFlight, cancellation), cancellation),
+                        producerExecutor))
+            .toArray(CompletableFuture[]::new);
+    CompletableFuture<Void> produced =
+        CompletableFuture.allOf(producers).whenComplete((ignored, error) -> drained.set(true));
     return CompletableFuture.allOf(
             Stream.concat(Stream.of(produced), Stream.of(sinks)).toArray(CompletableFuture[]::new))
         .handle(

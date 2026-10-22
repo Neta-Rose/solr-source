@@ -16,9 +16,11 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -42,6 +44,7 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReader;
+import org.apache.lucene.misc.store.HardlinkCopyDirectoryWrapper;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.IOContext;
@@ -49,6 +52,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOUtils;
+import org.apache.lucene.util.StringHelper;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.params.ModifiableSolrParams;
@@ -64,6 +68,12 @@ import org.apache.solr.util.RefCounted;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/*
+ * Mirror populates an empty collection with an identical schema without analysing anything: each
+ * target shard leader downloads the source segments its hash range needs, hard-links the ones it
+ * mostly keeps (trimming out-of-scope documents by docid), merges only sparse ones, installs the
+ * result, and its followers then copy it through Solr's own replica recovery.
+ */
 final class MirrorShard {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
@@ -71,6 +81,7 @@ final class MirrorShard {
   private static final Duration MAX_CLOCK_WAIT = Duration.ofMinutes(5);
   private static final String STAGING = "reindex-staging-";
   private static final int MAX_TRANSFERS = 32;
+  private static final double LINK_FRACTION = 0.1;
 
   private final SolrCore core;
   private final PhaseSpec spec;
@@ -133,12 +144,7 @@ final class MirrorShard {
               .toList();
       List<Staged> staged = joinAll(downloads, failed);
       long expected = staged.stream().mapToLong(s -> s.manifest().count()).sum();
-      if (staged.size() == 1 && staged.getFirst().wholeCommit()) {
-        Files.move(staged.getFirst().directory(), destination, StandardCopyOption.ATOMIC_MOVE);
-        restamp(destination);
-      } else {
-        merge(staged, destination);
-      }
+      assemble(staged, destination);
       IOUtils.fsync(dataDir, true);
       return Map.of("previous", previous, "built", buildName, Wire.COUNT, expected);
     } catch (IOException | RuntimeException e) {
@@ -345,25 +351,10 @@ final class MirrorShard {
     }
   }
 
-  private void restamp(Path destination) throws IOException {
-    try (Directory directory = FSDirectory.open(destination);
-        IndexWriter writer =
-            new IndexWriter(
-                directory,
-                writerConfig(IndexWriterConfig.OpenMode.APPEND)
-                    .setMergePolicy(NoMergePolicy.INSTANCE))) {
-      writer.setLiveCommitData(commitData().entrySet());
-      writer.commit();
-    }
-  }
-
-  private void merge(List<Staged> staged, Path destination) throws IOException {
-    Set<Integer> majors =
-        staged.stream().map(s -> s.snapshot().createdMajor()).collect(Collectors.toSet());
-    if (majors.size() != 1) {
-      throw new SolrException(
-          ErrorCode.BAD_REQUEST, "Source shards were created by different Lucene versions");
-    }
+  private void assemble(List<Staged> staged, Path destination) throws IOException {
+    IndexWriterConfig config = writerConfig(IndexWriterConfig.OpenMode.CREATE);
+    config.setIndexCreatedVersionMajor(createdMajor(staged));
+    config.setMergePolicy(new PerReaderMergePolicy(NoMergePolicy.INSTANCE));
     DirectoryFactory factory = core.getDirectoryFactory();
     Directory output =
         factory.get(
@@ -371,27 +362,95 @@ final class MirrorShard {
             DirectoryFactory.DirContext.DEFAULT,
             core.getSolrConfig().indexConfig.lockType);
     List<Closeable> resources = new ArrayList<>();
-    try {
-      List<CodecReader> selected = new ArrayList<>();
+    try (IndexWriter writer = new IndexWriter(new HardlinkCopyDirectoryWrapper(output), config)) {
+      Map<String, FixedBitSet> trims = new HashMap<>();
+      List<Directory> linked = new ArrayList<>();
+      List<CodecReader> merged = new ArrayList<>();
       for (Staged stage : staged) {
         Directory directory = FSDirectory.open(stage.directory());
         resources.add(directory);
-        DirectoryReader reader = stage.open(directory);
-        resources.add(reader);
-        selected.addAll(stage.filter(reader));
+        SegmentInfos infos = SegmentInfos.readCommit(directory, stage.manifest().segmentsFile());
+        Map<Boolean, List<SegmentCommitInfo>> byLinking =
+            infos.asList().stream()
+                .filter(info -> stage.selection(info).isPresent())
+                .collect(Collectors.partitioningBy(stage::linkable));
+        SegmentInfos committed = commitOnly(directory, infos, byLinking.get(false), infos);
+        if (!byLinking.get(false).isEmpty()) {
+          DirectoryReader reader = DirectoryReader.open(directory);
+          resources.add(reader);
+          merged.addAll(stage.filter(reader));
+        }
+        if (!byLinking.get(true).isEmpty()) {
+          commitOnly(directory, infos, byLinking.get(true), committed);
+          linked.add(directory);
+          byLinking
+              .get(true)
+              .forEach(
+                  info ->
+                      stage
+                          .trim(info)
+                          .ifPresent(
+                              bits -> trims.put(StringHelper.idToString(info.info.getId()), bits)));
+        }
       }
-      IndexWriterConfig config = writerConfig(IndexWriterConfig.OpenMode.CREATE);
-      config.setIndexCreatedVersionMajor(majors.iterator().next());
-      config.setMergePolicy(new PerReaderMergePolicy(config.getMergePolicy()));
-      try (IndexWriter writer = new IndexWriter(output, config)) {
-        writer.addIndexes(selected.toArray(CodecReader[]::new));
-        writer.setLiveCommitData(commitData().entrySet());
-        writer.commit();
-      }
+      writer.addIndexes(linked.toArray(Directory[]::new));
+      writer.addIndexes(merged.toArray(CodecReader[]::new));
+      trim(writer, trims);
+      writer.setLiveCommitData(commitData().entrySet());
+      writer.commit();
     } finally {
       IOUtils.close(resources.reversed());
       factory.release(output);
     }
+  }
+
+  private static SegmentInfos commitOnly(
+      Directory directory,
+      SegmentInfos infos,
+      List<SegmentCommitInfo> kept,
+      SegmentInfos generation)
+      throws IOException {
+    Set<String> names = kept.stream().map(info -> info.info.name).collect(Collectors.toSet());
+    SegmentInfos subset = infos.clone();
+    subset.updateGeneration(generation);
+    List.copyOf(subset.asList()).stream()
+        .filter(info -> !names.contains(info.info.name))
+        .forEach(subset::remove);
+    subset.commit(directory);
+    return subset;
+  }
+
+  private static void trim(IndexWriter writer, Map<String, FixedBitSet> trims) throws IOException {
+    if (trims.isEmpty()) {
+      return;
+    }
+    try (DirectoryReader reader = DirectoryReader.open(writer)) {
+      for (LeafReaderContext leaf : reader.leaves()) {
+        FixedBitSet keep =
+            trims.get(
+                StringHelper.idToString(
+                    ((SegmentReader) leaf.reader()).getSegmentInfo().info.getId()));
+        Bits live = leaf.reader().getLiveDocs();
+        for (int doc = 0; keep != null && doc < leaf.reader().maxDoc(); doc++) {
+          if (!keep.get(doc)
+              && (live == null || live.get(doc))
+              && writer.tryDeleteDocument(reader, leaf.docBase + doc) < 0) {
+            throw new SolrException(
+                ErrorCode.SERVER_ERROR, "Could not trim a linked segment of " + leaf.reader());
+          }
+        }
+      }
+    }
+  }
+
+  private static int createdMajor(List<Staged> staged) {
+    Set<Integer> majors =
+        staged.stream().map(s -> s.snapshot().createdMajor()).collect(Collectors.toSet());
+    if (majors.size() != 1) {
+      throw new SolrException(
+          ErrorCode.BAD_REQUEST, "Source shards were created by different Lucene versions");
+    }
+    return majors.iterator().next();
   }
 
   private IndexWriterConfig writerConfig(IndexWriterConfig.OpenMode mode) throws IOException {
@@ -477,23 +536,21 @@ final class MirrorShard {
 
   private record Staged(SnapshotRef snapshot, SegmentManifest manifest, Path directory) {
 
-    boolean wholeCommit() {
-      return manifest.wholeCommit(snapshot.segmentCount());
+    Optional<SegmentManifest.SegmentSelection> selection(SegmentCommitInfo info) {
+      return manifest.segments().stream()
+          .filter(selection -> selection.name().equals(info.info.name))
+          .findFirst();
     }
 
-    DirectoryReader open(Directory staged) throws IOException {
-      SegmentInfos infos = SegmentInfos.readCommit(staged, manifest.segmentsFile());
-      Set<String> wanted =
-          manifest.segments().stream()
-              .map(SegmentManifest.SegmentSelection::name)
-              .collect(Collectors.toSet());
-      for (SegmentCommitInfo info : List.copyOf(infos.asList())) {
-        if (!wanted.contains(info.info.name)) {
-          infos.remove(info);
-        }
-      }
-      infos.commit(staged);
-      return DirectoryReader.open(staged);
+    boolean linkable(SegmentCommitInfo info) {
+      SegmentManifest.SegmentSelection selection = selection(info).orElseThrow();
+      return selection.keep().isEmpty() || selection.count() >= LINK_FRACTION * info.info.maxDoc();
+    }
+
+    Optional<FixedBitSet> trim(SegmentCommitInfo info) {
+      return selection(info)
+          .filter(selection -> selection.keep().isPresent())
+          .map(selection -> selection.keepBits(info.info.maxDoc()));
     }
 
     List<CodecReader> filter(DirectoryReader reader) {

@@ -69,13 +69,13 @@ class MirrorIT {
             assertThat(doc.getFieldValue("title"))
                 .isEqualTo(original.get(id).getFieldValue("title")));
     assertThat(readOnly(target)).isFalse();
-    assertEveryReplicaHolds(target, expected);
+    b.assertReplicasHold(target, expected);
   }
 
   @Test
   void filtersAndReshardsWithoutAnalysis() throws Exception {
     String target = "resharded";
-    b.create(target, 2, 1);
+    b.create(target, 2, 2);
 
     Map<String, Object> status = mirror(target, "fq", "category:cat-2");
 
@@ -85,6 +85,7 @@ class MirrorIT {
     assertThat(b.count(target, "category:cat-2")).isEqualTo(expected);
     assertDocumentsLiveInTheirOwnShard(target);
     assertThat(readOnly(target)).isFalse();
+    b.assertReplicasHold(target, expected);
   }
 
   @Test
@@ -157,11 +158,14 @@ class MirrorIT {
   }
 
   @Test
-  void refusesTargetsWithNonNrtReplicas() throws Exception {
+  void syncsTlogReplicasFromTheirLeaders() throws Exception {
     String target = "tlogs";
     b.createWithTlogReplicas(target, 1, 2);
 
-    assertThatThrownBy(() -> mirror(target)).hasMessageContaining("NRT");
+    Map<String, Object> status = mirror(target);
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    b.assertReplicasHold(target, SOURCE_DOCS - 100);
     assertThat(readOnly(target)).isFalse();
   }
 
@@ -179,30 +183,6 @@ class MirrorIT {
 
   private static boolean readOnly(String collection) {
     return b.state(collection).isReadOnly();
-  }
-
-  private static void assertEveryReplicaHolds(String collection, long expected) throws Exception {
-    DocCollection state = b.state(collection);
-    long total = 0;
-    for (Slice slice : state.getActiveSlices()) {
-      long perShard = -1;
-      for (var replica : slice.getReplicas()) {
-        ModifiableSolrParams params = new ModifiableSolrParams();
-        params.set("q", "*:*");
-        params.set("rows", 0);
-        params.set("distrib", false);
-        long found;
-        try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
-          found = client.query(replica.getCoreName(), params).getResults().getNumFound();
-        }
-        if (perShard < 0) {
-          perShard = found;
-        }
-        assertThat(found).as("replica %s", replica.getCoreName()).isEqualTo(perShard);
-      }
-      total += perShard;
-    }
-    assertThat(total).isEqualTo(expected);
   }
 
   private static void assertDocumentsLiveInTheirOwnShard(String collection) throws Exception {

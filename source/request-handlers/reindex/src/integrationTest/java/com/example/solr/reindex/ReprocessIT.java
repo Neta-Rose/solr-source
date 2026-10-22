@@ -80,6 +80,22 @@ class ReprocessIT {
   }
 
   @Test
+  void loadsAnEmptyTargetOnItsLeadersAndRebuildsTheFollowers() throws Exception {
+    String target = "fresh";
+    b.create(target, 2, 2);
+
+    Map<String, Object> status = b.run(target, remote());
+
+    assertThat(status.get("state")).as("%s", status).isEqualTo("SUCCEEDED");
+    assertThat(
+            b.state(target).getSlices().stream()
+                .mapToInt(slice -> slice.getReplicas().size())
+                .sum())
+        .isEqualTo(4);
+    b.assertReplicasHold(target, SOURCE_DOCS);
+  }
+
+  @Test
   void cleanRemovesDocumentsTheSourceDoesNotHave() throws Exception {
     String target = "cleaned";
     b.create(target, 2, 1);

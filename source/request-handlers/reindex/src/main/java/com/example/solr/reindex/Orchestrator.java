@@ -40,6 +40,7 @@ final class Orchestrator implements Runnable {
   private static final String FAILED = "failed";
 
   private final JobRecord record;
+  private final NodeServices services;
   private final JobStore store;
   private final Rpc target;
   private final Rpc source;
@@ -55,6 +56,7 @@ final class Orchestrator implements Runnable {
 
   Orchestrator(JobRecord record, NodeServices services, String handler) {
     this.record = record;
+    this.services = services;
     this.store = services.jobStore();
     this.target = services.local(handler);
     this.source = services.source(record.request().source());
@@ -84,9 +86,6 @@ final class Orchestrator implements Runnable {
       DocCollection collection = targetState.get().getCollection(record.collection());
       Set<String> live = targetState.get().getLiveNodes();
       require(
-          replicasOf(collection).allMatch(replica -> replica.getType() == Replica.Type.NRT),
-          "mirror needs a target collection made of NRT replicas only");
-      require(
           replicasOf(collection).allMatch(replica -> replica.isActive(live)),
           "mirror needs every target replica to be active");
     } else if (!request().allowLossy()
@@ -105,11 +104,15 @@ final class Orchestrator implements Runnable {
     abandoned =
         previous
             .filter(map -> !JobRecord.State.RUNNING.name().equals(map.get(Wire.STATE)))
-            .filter(map -> Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD)));
+            .filter(
+                map ->
+                    Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD))
+                        || !JobRecord.dropped(map).isEmpty());
     abandoned.ifPresent(
         map -> {
-          record.holdReadOnly(true);
+          record.holdReadOnly(Boolean.TRUE.equals(map.get(JobRecord.READ_ONLY_HELD)));
           record.installs(JobRecord.installs(map));
+          record.dropped(JobRecord.dropped(map));
         });
   }
 
@@ -119,7 +122,12 @@ final class Orchestrator implements Runnable {
         "Reindex job {} started on {}: {}", record.id(), record.collection(), request().toMap());
     try {
       abandoned.ifPresent(this::recover);
-      Map<String, Object> result = request().mode() == Mode.MIRROR ? mirror() : reprocess();
+      Map<String, Object> result =
+          switch (request().mode()) {
+            case MIRROR -> mirror();
+            case REPROCESS -> reprocess();
+            case REPAIR -> repair();
+          };
       long missing = total(result, "missing");
       long extra = total(result, "extra");
       if (missing + extra == 0 || request().dryRun()) {
@@ -168,7 +176,10 @@ final class Orchestrator implements Runnable {
                 + "; the collection stays read-only until they are repaired");
       }
     }
-    setReadOnly(false);
+    restoreFollowers();
+    if (record.readOnlyHeld()) {
+      setReadOnly(false);
+    }
     record.installs(List.of());
     record.holdReadOnly(false);
     save(true);
@@ -200,17 +211,111 @@ final class Orchestrator implements Runnable {
       return summarize(
           fanOut("diff", leaders(current, PhaseSpec.Phase.DIFF, before, Map.of(), marks)));
     }
-    fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), marks));
-    settle();
-    commitSource();
-    Map<String, SnapshotRef> after = pin(current);
-    commitTarget();
-    fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
-    commitTarget();
-    Map<String, Object> verified =
-        summarize(fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
+    if (request().rebuildReplicas() && marks.values().stream().allMatch(Mark::empty)) {
+      dropFollowers();
+    }
+    Map<String, Object> verified;
+    try {
+      fanOut("copy", leaders(current, PhaseSpec.Phase.COPY, before, Map.of(), marks));
+      settle();
+      commitSource();
+      Map<String, SnapshotRef> after = pin(current);
+      commitTarget();
+      fanOut("converge", leaders(current, PhaseSpec.Phase.CONVERGE, before, after, marks));
+      commitTarget();
+      verified =
+          summarize(
+              fanOut("verify", leaders(current, PhaseSpec.Phase.VERIFY, before, after, marks)));
+    } finally {
+      restoreFollowers();
+    }
     awaitHealthyReplicas();
     return verified;
+  }
+
+  private Map<String, Object> repair() {
+    Plan current = plan();
+    commitSource();
+    Map<String, SnapshotRef> before = pin(current);
+    checkRouting(current, before);
+    Map<String, Object> result =
+        summarize(
+            fanOut("repair", leaders(current, PhaseSpec.Phase.REPAIR, before, Map.of(), Map.of())));
+    if (!request().dryRun()) {
+      commitTarget();
+      awaitHealthyReplicas();
+    }
+    return result;
+  }
+
+  private void dropFollowers() {
+    record.phase("drop-followers");
+    List<Map<String, Object>> dropped =
+        followers()
+            .map(
+                follower ->
+                    Map.<String, Object>of(
+                        "shard", follower.getShard(),
+                        "node", follower.getNodeName(),
+                        "type", follower.getType().name(),
+                        "replica", follower.getName()))
+            .toList();
+    record.dropped(dropped);
+    save(true);
+    dropped.forEach(
+        follower ->
+            collections(
+                "DELETEREPLICA",
+                "shard",
+                follower.get("shard"),
+                "replica",
+                follower.get("replica")));
+  }
+
+  private void restoreFollowers() {
+    List<Map<String, Object>> dropped = record.dropped();
+    if (dropped.isEmpty()) {
+      return;
+    }
+    record.phase("restore-followers");
+    dropped.forEach(
+        follower ->
+            collections(
+                "ADDREPLICA",
+                "shard",
+                follower.get("shard"),
+                "node",
+                follower.get("node"),
+                "type",
+                follower.get("type")));
+    record.dropped(List.of());
+    save(true);
+  }
+
+  private void resyncFollowers() {
+    record.phase("resync");
+    targetState
+        .get()
+        .getCollection(record.collection())
+        .getActiveSlices()
+        .forEach(
+            slice ->
+                services.resync(
+                    record.collection(),
+                    slice.getName(),
+                    slice.getLeader().getName(),
+                    slice.getReplicas().stream()
+                        .filter(replica -> !replica.equals(slice.getLeader()))
+                        .filter(replica -> replica.getType() != Replica.Type.PULL)
+                        .map(Replica::getName)
+                        .collect(Collectors.toSet())));
+  }
+
+  private Stream<Replica> followers() {
+    return targetState.get().getCollection(record.collection()).getActiveSlices().stream()
+        .flatMap(
+            slice ->
+                slice.getReplicas().stream().filter(replica -> !replica.equals(slice.getLeader())));
   }
 
   private void awaitHealthyReplicas() {
@@ -279,8 +384,7 @@ final class Orchestrator implements Runnable {
       Map<String, SnapshotRef> snapshots = pin(current);
       long clockFloor =
           snapshots.values().stream().mapToLong(SnapshotRef::maxVersion).max().orElse(0);
-      List<Assignment> builds =
-          replicas(current, PhaseSpec.Phase.MIRROR_BUILD, snapshots, clockFloor);
+      List<Assignment> builds = builders(current, snapshots, clockFloor);
       Round built = round("build", builds, true);
       List<Assignment> installs =
           built.succeeded().entrySet().stream()
@@ -297,14 +401,6 @@ final class Orchestrator implements Runnable {
         writable = discard(installs);
         throw installed.failure();
       }
-      if (!sameReplicas(current)) {
-        discard(installs);
-        writable = false;
-        throw new SolrException(
-            ErrorCode.SERVER_ERROR,
-            "Target replicas changed while the mirror was installed; the collection stays"
-                + " read-only until replicas that were not part of the mirror are removed");
-      }
       record.installs(List.of());
       save(true);
       Round cleanup = round("cleanup", phase(installs, PhaseSpec.Phase.MIRROR_COMMIT), false);
@@ -314,6 +410,10 @@ final class Orchestrator implements Runnable {
             record.id(),
             cleanup.failures());
       }
+      restoreWrites();
+      writable = false;
+      resyncFollowers();
+      awaitHealthyReplicas();
       return summarize(installed.succeeded());
     } finally {
       if (writable) {
@@ -350,17 +450,6 @@ final class Orchestrator implements Runnable {
     }
   }
 
-  private boolean sameReplicas(Plan current) {
-    DocCollection collection = targetState.get().getCollection(record.collection());
-    Set<String> now = replicasOf(collection).map(Replica::getCoreName).collect(Collectors.toSet());
-    Set<String> planned =
-        current.targets().stream()
-            .flatMap(shard -> shard.replicas().stream())
-            .map(CoreRef::core)
-            .collect(Collectors.toSet());
-    return now.equals(planned);
-  }
-
   private Plan plan() {
     Plan current = plan;
     if (current == null) {
@@ -385,7 +474,9 @@ final class Orchestrator implements Runnable {
             (assignment, result) -> {
               Mark mark =
                   new Mark(
-                      ((Number) result.get("mark")).longValue(), (String) result.get("baseline"));
+                      ((Number) result.get("mark")).longValue(),
+                      (String) result.get("baseline"),
+                      ((Number) result.get("documents")).longValue() == 0);
               pinned.add(new Pinned(target, assignment.core(), mark.baseline()));
               marks.put(assignment.shard(), mark);
             });
@@ -418,10 +509,11 @@ final class Orchestrator implements Runnable {
     settled(calls.values().stream());
     Map<String, SnapshotRef> snapshots = new LinkedHashMap<>();
     calls.forEach((slice, call) -> snapshots.put(slice, Rpc.join(call)));
-    if (request().mode() == Mode.REPROCESS
+    if (request().mode() != Mode.MIRROR
         && snapshots.values().stream().anyMatch(SnapshotRef::blocks)) {
       throw new SolrException(
-          ErrorCode.BAD_REQUEST, "reprocess does not support nested documents; use mirror");
+          ErrorCode.BAD_REQUEST,
+          request().mode().wireName() + " does not support nested documents; use mirror");
     }
     return snapshots;
   }
@@ -491,20 +583,23 @@ final class Orchestrator implements Runnable {
         .toList();
   }
 
-  private List<Assignment> replicas(
-      Plan current, PhaseSpec.Phase phase, Map<String, SnapshotRef> snapshots, long clockFloor) {
+  private List<Assignment> builders(
+      Plan current, Map<String, SnapshotRef> snapshots, long clockFloor) {
     return current.targets().stream()
-        .flatMap(
+        .map(
             shard ->
-                shard.replicas().stream()
-                    .map(
-                        core ->
-                            new Assignment(
-                                shard.slice(),
-                                core,
-                                PhaseSpec.of(record.id(), phase, request(), inPlace, shard, current)
-                                    .withSnapshots(snapshots, Map.of())
-                                    .withMirror(PhaseSpec.MirrorStep.planned(clockFloor)))))
+                new Assignment(
+                    shard.slice(),
+                    shard.leader(),
+                    PhaseSpec.of(
+                            record.id(),
+                            PhaseSpec.Phase.MIRROR_BUILD,
+                            request(),
+                            inPlace,
+                            shard,
+                            current)
+                        .withSnapshots(snapshots, Map.of())
+                        .withMirror(PhaseSpec.MirrorStep.planned(clockFloor))))
         .toList();
   }
 
@@ -698,10 +793,16 @@ final class Orchestrator implements Runnable {
   }
 
   private void setReadOnly(boolean readOnly) {
+    collections("MODIFYCOLLECTION", "readOnly", readOnly);
+  }
+
+  private void collections(String action, Object... pairs) {
     ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("action", "MODIFYCOLLECTION");
+    params.set("action", action);
     params.set("collection", record.collection());
-    params.set("readOnly", readOnly);
+    for (int i = 0; i < pairs.length; i += 2) {
+      params.set((String) pairs[i], String.valueOf(pairs[i + 1]));
+    }
     String baseUrl =
         replicasOf(targetState.get().getCollection(record.collection()))
             .findFirst()
@@ -842,7 +943,7 @@ final class Orchestrator implements Runnable {
     return value instanceof NamedList<?> list ? Rpc.map(list) : (Map<String, Object>) value;
   }
 
-  private record Mark(long version, String baseline) {}
+  private record Mark(long version, String baseline, boolean empty) {}
 
   private record Pinned(Rpc rpc, CoreRef core, String id) {}
 

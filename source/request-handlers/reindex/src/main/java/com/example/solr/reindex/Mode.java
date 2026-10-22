@@ -7,7 +7,8 @@ import org.apache.solr.common.SolrException.ErrorCode;
 
 enum Mode {
   REPROCESS,
-  MIRROR;
+  MIRROR,
+  REPAIR;
 
   static Mode parse(String value) {
     return Arrays.stream(values())
@@ -17,7 +18,7 @@ enum Mode {
             () ->
                 new SolrException(
                     ErrorCode.BAD_REQUEST,
-                    "Unknown mode '" + value + "', expected reprocess or mirror"));
+                    "Unknown mode '" + value + "', expected reprocess, mirror or repair"));
   }
 
   String wireName() {

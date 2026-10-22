@@ -19,6 +19,7 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 import org.apache.solr.client.solrj.SolrClient;
 import org.apache.solr.client.solrj.SolrRequest;
+import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
 import org.apache.solr.client.solrj.response.QueryResponse;
@@ -27,6 +28,7 @@ import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.SolrDocumentList;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.DocCollection;
+import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.core.CoreContainer;
@@ -196,6 +198,30 @@ final class Cluster {
         result instanceof NamedList<?> list ? Rpc.map(list) : (Map<String, Object>) result;
     assertThat(map).as("result of %s", status).containsKey(key);
     return ((Number) map.get(key)).longValue();
+  }
+
+  void assertReplicasHold(String collection, long expected) throws Exception {
+    DocCollection state = state(collection);
+    long total = 0;
+    for (Slice slice : state.getActiveSlices()) {
+      long perShard = -1;
+      for (var replica : slice.getReplicas()) {
+        ModifiableSolrParams params = new ModifiableSolrParams();
+        params.set("q", "*:*");
+        params.set("rows", 0);
+        params.set("distrib", false);
+        long found;
+        try (var client = new HttpJettySolrClient.Builder(replica.getBaseUrl()).build()) {
+          found = client.query(replica.getCoreName(), params).getResults().getNumFound();
+        }
+        if (perShard < 0) {
+          perShard = found;
+        }
+        assertThat(found).as("replica %s", replica.getCoreName()).isEqualTo(perShard);
+      }
+      total += perShard;
+    }
+    assertThat(total).isEqualTo(expected);
   }
 
   void assertNoLeftovers() throws Exception {

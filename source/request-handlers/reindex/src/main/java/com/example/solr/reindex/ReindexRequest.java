@@ -29,6 +29,8 @@ record ReindexRequest(
     Duration lease,
     List<String> skipFields,
     boolean allowLossy,
+    Comparison comparison,
+    boolean rebuildReplicas,
     long now) {
 
   static final String MODE = "mode";
@@ -49,6 +51,7 @@ record ReindexRequest(
   static final String SKIP_FIELDS = "skipFields";
   static final String ALLOW_LOSSY = "allowLossy";
   static final String NOW = "now";
+  static final String REBUILD_REPLICAS = "rebuildReplicas";
 
   static final int AUTO = 0;
 
@@ -77,8 +80,8 @@ record ReindexRequest(
     require(
         lease.compareTo(MIN_LEASE) >= 0 && lease.compareTo(MAX_LEASE) <= 0,
         LEASE + " must be in [" + MIN_LEASE.toSeconds() + ", " + MAX_LEASE.toSeconds() + "]");
-    require(
-        mode != Mode.MIRROR || !dryRun, "dryRun compares documents and applies to reprocess only");
+    Objects.requireNonNull(comparison);
+    require(mode != Mode.MIRROR || !dryRun, "dryRun does not apply to mirror");
   }
 
   static ReindexRequest parse(
@@ -120,16 +123,19 @@ record ReindexRequest(
                 .filter(value -> !value.isEmpty())
                 .toList(),
             params.getBool(ALLOW_LOSSY, false),
+            Comparison.parse(params),
+            params.getBool(REBUILD_REPLICAS, true),
             System.currentTimeMillis());
     require(
-        !(request.inPlace(targetCollection) && request.mode == Mode.MIRROR),
-        "mirror needs a source other than the target collection");
+        !(request.inPlace(targetCollection) && request.mode != Mode.REPROCESS),
+        request.mode.wireName() + " needs a source other than the target collection");
     require(
         !(request.inPlace(targetCollection) && request.clean),
         "clean does not apply when a collection is reprocessed in place");
     return request;
   }
 
+  @SuppressWarnings("unchecked")
   static ReindexRequest fromMap(Map<String, Object> map, SourceRegistry sources) {
     @SuppressWarnings("unchecked")
     Map<String, Object> source = (Map<String, Object>) map.get("source");
@@ -155,6 +161,8 @@ record ReindexRequest(
         Duration.ofSeconds(number(map, LEASE).longValue()),
         strings(map, SKIP_FIELDS),
         (Boolean) map.get(ALLOW_LOSSY),
+        Comparison.fromMap((Map<String, Object>) map.get("comparison")),
+        (Boolean) map.get(REBUILD_REPLICAS),
         number(map, NOW).longValue());
   }
 
@@ -175,6 +183,8 @@ record ReindexRequest(
     map.put(LEASE, lease.toSeconds());
     map.put(SKIP_FIELDS, skipFields);
     map.put(ALLOW_LOSSY, allowLossy);
+    map.put("comparison", comparison.toMap());
+    map.put(REBUILD_REPLICAS, rebuildReplicas);
     map.put(NOW, now);
     return map;
   }
@@ -208,6 +218,8 @@ record ReindexRequest(
         lease,
         skipFields,
         allowLossy,
+        comparison,
+        rebuildReplicas,
         now);
   }
 

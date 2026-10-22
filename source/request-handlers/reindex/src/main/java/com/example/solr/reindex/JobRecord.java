@@ -6,11 +6,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import lombok.RequiredArgsConstructor;
 
+@RequiredArgsConstructor
 final class JobRecord {
 
   static final String READ_ONLY_HELD = "readOnlyHeld";
   static final String INSTALLS = "mirrorInstalls";
+  static final String DROPPED = "droppedReplicas";
 
   enum State {
     RUNNING,
@@ -33,13 +36,7 @@ final class JobRecord {
   private volatile String error;
   private volatile boolean readOnlyHeld;
   private volatile List<Map<String, Object>> installs = List.of();
-
-  JobRecord(String id, String collection, String node, ReindexRequest request) {
-    this.id = id;
-    this.collection = collection;
-    this.node = node;
-    this.request = request;
-  }
+  private volatile List<Map<String, Object>> dropped = List.of();
 
   String id() {
     return id;
@@ -74,6 +71,23 @@ final class JobRecord {
     return (List<Map<String, Object>>) saved.getOrDefault(INSTALLS, List.of());
   }
 
+  boolean readOnlyHeld() {
+    return readOnlyHeld;
+  }
+
+  List<Map<String, Object>> dropped() {
+    return dropped;
+  }
+
+  void dropped(List<Map<String, Object>> replicas) {
+    this.dropped = List.copyOf(replicas);
+  }
+
+  @SuppressWarnings("unchecked")
+  static List<Map<String, Object>> dropped(Map<String, Object> saved) {
+    return (List<Map<String, Object>>) saved.getOrDefault(DROPPED, List.of());
+  }
+
   void shard(String shard, Map<String, Object> progress) {
     shards.put(shard, progress);
   }
@@ -102,6 +116,7 @@ final class JobRecord {
     map.put(Wire.RESULT, result);
     map.put(READ_ONLY_HELD, readOnlyHeld);
     map.put(INSTALLS, installs);
+    map.put(DROPPED, dropped);
     if (error != null) {
       map.put(Wire.ERROR, error);
     }

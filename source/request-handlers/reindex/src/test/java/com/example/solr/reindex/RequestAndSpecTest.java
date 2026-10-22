@@ -73,6 +73,23 @@ class RequestAndSpecTest {
   }
 
   @Test
+  void parsesARepairComparison() {
+    ReindexRequest request =
+        parse(
+            "mode", "repair",
+            "source.collection", "src",
+            "compare.ignore", "indexed_at, ts",
+            "compare.newer", "field(event_ts)",
+            "compare.newer", "max(seq_l,0)");
+    assertThat(request.mode()).isEqualTo(Mode.REPAIR);
+    assertThat(request.comparison().ignored()).containsExactly("indexed_at", "ts");
+    assertThat(request.comparison().newer()).containsExactly("field(event_ts)", "max(seq_l,0)");
+    assertThat(request.rebuildReplicas()).isTrue();
+    assertThat(ReindexRequest.fromMap(request.toMap(), REGISTRY)).isEqualTo(request);
+    assertThatThrownBy(() -> parse("mode", "repair")).hasMessageContaining("repair needs a source");
+  }
+
+  @Test
   void refusesCredentialsInRequestParameters() {
     assertThatThrownBy(() -> parse("source", "prod", "source.password", "guess"))
         .hasMessageContaining("credentials");

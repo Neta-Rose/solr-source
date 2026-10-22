@@ -31,6 +31,7 @@ record PhaseSpec(
     CONVERGE(false),
     VERIFY(false),
     DIFF(false),
+    REPAIR(false),
     MIRROR_BUILD(true),
     MIRROR_INSTALL(true),
     MIRROR_ROLLBACK(true),

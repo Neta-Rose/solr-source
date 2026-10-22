@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import lombok.RequiredArgsConstructor;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.core.CoreContainer;
@@ -21,6 +22,7 @@ import org.apache.solr.core.SolrCore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+@RequiredArgsConstructor
 final class TargetTasks implements Closeable {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
@@ -31,12 +33,6 @@ final class TargetTasks implements Closeable {
   private final CoreContainer container;
   private final Executor io;
   private final SourceSnapshots snapshots;
-
-  TargetTasks(CoreContainer container, Executor io, SourceSnapshots snapshots) {
-    this.container = container;
-    this.io = io;
-    this.snapshots = snapshots;
-  }
 
   void start(String coreName, String step, PhaseSpec spec, Rpc source, BooleanSupplier wanted) {
     String key = key(spec.job(), coreName, step);
@@ -122,11 +118,24 @@ final class TargetTasks implements Closeable {
       if (core == null) {
         throw new SolrException(ErrorCode.NOT_FOUND, "Core " + coreName + " is not loaded");
       }
-      return task.spec.phase().mirror()
-          ? new MirrorShard(core, task.spec, source, io, task.cancellation, task.progress).run()
-          : new ReprocessShard(
-                  core, task.spec, source, io, task.cancellation, task.progress, snapshots)
-              .run();
+      return switch (task.spec.phase()) {
+        case MIRROR_BUILD, MIRROR_INSTALL, MIRROR_ROLLBACK, MIRROR_COMMIT ->
+            new MirrorShard(core, task.spec, source, io, task.cancellation, task.progress).run();
+        case REPAIR ->
+            new RepairShard(
+                    core,
+                    task.spec,
+                    new SourceClient(task.spec, source, io),
+                    new CasWriter(
+                        core, task.spec.request().chain(), task.spec.request().skipFields()),
+                    task.cancellation,
+                    task.progress)
+                .run();
+        default ->
+            new ReprocessShard(
+                    core, task.spec, source, io, task.cancellation, task.progress, snapshots)
+                .run();
+      };
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }

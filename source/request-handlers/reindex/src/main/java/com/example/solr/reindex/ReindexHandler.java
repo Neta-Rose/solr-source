@@ -1,31 +1,13 @@
 /*
- * Fast, hermetic reindexing for SolrCloud collections.
+ * Fast, hermetic Solr-to-Solr reindexing, driven like the DataImportHandler was. Register it (for
+ * example at /reindex) in the config set of every collection involved, on both clusters:
  *
- * Register this handler (for example at /reindex) in the config set of every collection that
- * takes part, on the source cluster and on the target cluster alike, then drive it the way the
- * DataImportHandler was driven:
+ *   /solr/<target>/reindex?command=start&mode=reprocess|mirror|repair&source=<name>&fq=...
+ *   /solr/<target>/reindex?command=status|abort
  *
- *   /solr/<target>/reindex?command=start&source.zkHost=...&source.collection=...&fq=...
- *   /solr/<target>/reindex?command=status
- *   /solr/<target>/reindex?command=abort
- *
- * mode=reprocess (default) re-runs the target update chain and analysis over the stored fields of
- * every source document in scope (q, fq). Each target shard leader pulls only its own hash range,
- * straight from a pinned commit of the matching source shards, in parallel slices, and writes it
- * through the local chain on many threads with optimistic concurrency. A target document that
- * changed after the job began always wins over the copy, so writes never pause. Changes made on
- * the source while the job runs are caught up from a second pinned commit, documents deleted at
- * the source are swept (clean=true also removes target-only documents), and the job only succeeds
- * when an id-by-id comparison against the source finds nothing missing or unexpected.
- * dryRun=true performs that comparison alone.
- *
- * mode=mirror copies segment files instead of documents, for populating a collection with the
- * same schema (for example a test cluster) with no analysis at all. Segments outside the scope
- * are skipped, partial segments are filtered with addIndexes, every file is checksummed, and all
- * replicas switch to the new index together or roll back together.
- *
- * Job state lives in ZooKeeper, so status and abort work from any node, at most one job runs per
- * collection, and work stops if the coordinating node disappears.
+ * Every job reads pinned, leased commits of the source shard leaders, runs on the target shard
+ * leaders in parallel, keeps its state in ZooKeeper, and succeeds only when the result has been
+ * verified and every target replica has caught up.
  */
 package com.example.solr.reindex;
 
@@ -214,7 +196,8 @@ public final class ReindexHandler extends RequestHandlerBase implements SolrCore
           SOURCE_DOCS,
           SOURCE_IDS,
           SOURCE_FETCH,
-          SOURCE_EXISTS ->
+          SOURCE_EXISTS,
+          SOURCE_DIGESTS ->
           PermissionNameProvider.Name.READ_PERM;
     };
   }

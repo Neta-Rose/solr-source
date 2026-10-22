@@ -23,6 +23,7 @@
   <field name="tags" type="string" indexed="true" stored="true" multiValued="true"/>
   <field name="everything" type="text" indexed="true" stored="true" multiValued="true"/>
   <dynamicField name="*_s" type="string" indexed="true" stored="true"/>
+  <dynamicField name="*_l" type="plong" indexed="true" stored="true"/>
   <copyField source="title" dest="everything"/>
   <copyField source="body" dest="everything"/>
 </schema>

@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandles;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
@@ -108,6 +109,13 @@ final class NodeServices implements Closeable {
 
   Supplier<ClusterState> sourceState(SourceSpec spec) {
     return spec.local() ? localState() : remote(spec)::clusterState;
+  }
+
+  void resync(String collection, String shard, String leader, Set<String> followers) {
+    container
+        .getZkController()
+        .getShardTerms(collection, shard)
+        .ensureTermsIsHigher(leader, followers);
   }
 
   void launch(String job, Runnable work) {
