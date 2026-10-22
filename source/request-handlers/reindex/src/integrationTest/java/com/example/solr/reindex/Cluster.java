@@ -224,6 +224,21 @@ final class Cluster {
     assertThat(total).isEqualTo(expected);
   }
 
+  void awaitReplicasHold(String collection, long expected) throws Exception {
+    Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
+    while (true) {
+      try {
+        assertReplicasHold(collection, expected);
+        return;
+      } catch (AssertionError e) {
+        if (Instant.now().isAfter(deadline)) {
+          throw e;
+        }
+        Thread.sleep(200);
+      }
+    }
+  }
+
   void assertNoLeftovers() throws Exception {
     Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
     while (true) {

@@ -173,7 +173,7 @@ class MirrorIT {
 
   private static void assertEveryReplicaTakesWrites(String target, long held) throws Exception {
     b.index(target, Corpus.documents(SOURCE_DOCS, SOURCE_DOCS + 10));
-    b.assertReplicasHold(target, held + 10);
+    b.awaitReplicasHold(target, held + 10);
   }
 
   private Map<String, Object> mirror(String target, String... extra) throws Exception {
