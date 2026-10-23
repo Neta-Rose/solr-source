@@ -49,19 +49,27 @@ tasks.named<Test>("integrationTest") {
     maxHeapSize = "3g"
 }
 
-val integrationTestOnSolr9 by tasks.registering(Test::class) {
-    description = "Runs the integration tests against Solr 9."
-    group = "verification"
-    testClassesDirs = integrationTestSolr9.output.classesDirs
-    classpath = integrationTestSolr9.runtimeClasspath
-    useJUnitPlatform()
-    maxHeapSize = "3g"
-    shouldRunAfter(tasks.named("integrationTest"))
-    jvmArgs("-Djava.security.egd=file:/dev/./urandom")
-    systemProperty("jqwik.database", layout.buildDirectory.file("jqwik-database").get().asFile.path)
-    testLogging {
-        events("failed")
-        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+val solr9TestRuns = listOf(libs.versions.solr9.asProvider(), libs.versions.solr9.latest).map { solr ->
+    val version = solr.get()
+    val runtime = configurations["integrationTestSolr9RuntimeClasspath"].copyRecursive().apply {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "org.apache.solr") useVersion(version)
+        }
+    }
+    tasks.register<Test>("integrationTestOnSolr$version") {
+        description = "Runs the integration tests against Solr $version."
+        group = "verification"
+        testClassesDirs = integrationTestSolr9.output.classesDirs
+        classpath = integrationTestSolr9.output + solr9.output + runtime
+        useJUnitPlatform()
+        maxHeapSize = "3g"
+        shouldRunAfter(tasks.named("integrationTest"))
+        jvmArgs("-Djava.security.egd=file:/dev/./urandom")
+        systemProperty("jqwik.database", layout.buildDirectory.file("jqwik-database").get().asFile.path)
+        testLogging {
+            events("failed")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
     }
 }
 
@@ -71,7 +79,7 @@ val solr9Jar by tasks.registering(Jar::class) {
 }
 
 tasks.named("check") {
-    dependsOn(integrationTestOnSolr9)
+    dependsOn(solr9TestRuns)
 }
 
 tasks.named("assemble") {

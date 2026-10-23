@@ -238,10 +238,13 @@ final class Cluster {
   }
 
   static QueryResponse queryCore(Replica replica, ModifiableSolrParams params) throws Exception {
+    QueryResponse response = new QueryResponse();
     try (var client = Platform.httpClient().build()) {
-      return new QueryRequest(params)
-          .processWithBaseUrl(client, replica.getBaseUrl(), replica.getCoreName());
+      response.setResponse(
+          Platform.request(
+              client, replica.getBaseUrl(), new QueryRequest(params), replica.getCoreName()));
     }
+    return response;
   }
 
   void assertNoLeftovers() throws Exception {

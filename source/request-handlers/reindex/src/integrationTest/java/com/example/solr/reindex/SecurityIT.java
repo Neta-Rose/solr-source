@@ -122,7 +122,7 @@ class SecurityIT {
     request.setBasicAuthCredentials(user, PASSWORD);
     String baseUrl = cluster.getJettySolrRunners().get(0).getBaseUrl().toString();
     try (var client = Platform.httpClient().build()) {
-      return client.requestWithBaseUrl(baseUrl, request, collection);
+      return Platform.request(client, baseUrl, request, collection);
     }
   }
 

@@ -62,8 +62,11 @@ final class Rpc {
         CompletableFuture.supplyAsync(
             () -> {
               try {
-                return client.requestWithBaseUrl(
-                    baseUrl, new GenericSolrRequest(SolrRequest.METHOD.POST, path, params), null);
+                return Platform.request(
+                    client,
+                    baseUrl,
+                    new GenericSolrRequest(SolrRequest.METHOD.POST, path, params),
+                    null);
               } catch (SolrServerException | IOException e) {
                 throw new CompletionException(
                     new IOException("Request " + path + " at " + baseUrl + " failed", e));
@@ -116,7 +119,8 @@ final class Rpc {
   private NamedList<Object> send(CoreRef target, String path, ModifiableSolrParams params) {
     onUse.run();
     try {
-      return client.requestWithBaseUrl(
+      return Platform.request(
+          client,
           target.baseUrl(),
           new GenericSolrRequest(SolrRequest.METHOD.POST, path, params).setRequiresCollection(true),
           target.core());
