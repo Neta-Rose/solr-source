@@ -25,7 +25,7 @@ make down           # stop (make clean also drops volumes and build output)
 | `./gradlew integrationTest` | Embedded Solr core and in-process 2-shard SolrCloud tests. |
 | `./gradlew :deployment-tests:test` | Boots every config set under `configs/` against the built jars. |
 | `./gradlew spotlessApply` | Formats Java with google-java-format. `check` fails on drift. |
-| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`, nothing else. |
+| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`, nothing else; Solr 9 builds into `build/jars-solr9/`. |
 | `./gradlew :clause-stats:jmh` | JMH benchmark of tap overhead; report in `build/results/jmh/`. |
 | `make configs CONFIGSETS="conf1"` | Re-upload config sets to ZooKeeper without restarting. |
 

@@ -22,16 +22,6 @@ testing {
                 implementation(lib("assertj-core"))
                 implementation(lib("jqwik"))
             }
-            targets.configureEach {
-                testTask.configure {
-                    jvmArgs("-Djava.security.egd=file:/dev/./urandom")
-                    systemProperty("jqwik.database", layout.buildDirectory.file("jqwik-database").get().asFile.path)
-                    testLogging {
-                        events("failed")
-                        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
-                    }
-                }
-            }
         }
 
         register<JvmTestSuite>("integrationTest") {
@@ -42,6 +32,15 @@ testing {
                 }
             }
         }
+    }
+}
+
+tasks.withType<Test>().configureEach {
+    jvmArgs("-Djava.security.egd=file:/dev/./urandom")
+    systemProperty("jqwik.database", layout.buildDirectory.file("jqwik-database").get().asFile.path)
+    testLogging {
+        events("failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }
 

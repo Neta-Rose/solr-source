@@ -36,8 +36,10 @@ final class JobStore {
             zk.createData(
                 owner(collection), job.getBytes(StandardCharsets.UTF_8), CreateMode.EPHEMERAL);
           } catch (AlreadyExistsException e) {
-            throw new SolrException(
-                ErrorCode.CONFLICT, "A reindex job is already running on " + collection);
+            if (!owns(collection, job)) {
+              throw new SolrException(
+                  ErrorCode.CONFLICT, "A reindex job is already running on " + collection);
+            }
           }
           try {
             if (zk.hasData(abort(collection))) {
@@ -75,10 +77,12 @@ final class JobStore {
   Optional<Map<String, Object>> load(String collection) {
     return zookeeper(
         () -> {
-          if (!zk.hasData(base(collection))) {
+          byte[] data;
+          try {
+            data = zk.getData(base(collection)).getData();
+          } catch (NoSuchElementException e) {
             return Optional.empty();
           }
-          byte[] data = zk.getData(base(collection)).getData();
           if (data == null || data.length == 0) {
             return Optional.empty();
           }
@@ -116,12 +120,8 @@ final class JobStore {
   Map<String, Long> shardTerms(String collection, String shard) {
     return zookeeper(
         () -> {
-          String path = "/collections/" + collection + "/terms/" + shard;
-          if (!zk.hasData(path)) {
-            return Map.of();
-          }
           Map<String, Long> terms = new LinkedHashMap<>();
-          zk.getJson(path)
+          zk.getJson("/collections/" + collection + "/terms/" + shard)
               .forEach((replica, term) -> terms.put(replica, ((Number) term).longValue()));
           return terms;
         });
@@ -176,7 +176,7 @@ final class JobStore {
   private static <T> T zookeeper(ZkCall<T> call) {
     try {
       return call.run();
-    } catch (SolrException e) {
+    } catch (RuntimeException e) {
       throw e;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();

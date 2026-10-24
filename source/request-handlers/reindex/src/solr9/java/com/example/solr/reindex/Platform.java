@@ -16,9 +16,11 @@ final class Platform {
     return new Http2SolrClient.Builder();
   }
 
+  @SuppressWarnings("deprecation")
   static NamedList<Object> request(
       HttpSolrClientBase client, String baseUrl, SolrRequest<?> request, String core)
       throws SolrServerException, IOException {
-    return ((Http2SolrClient) client).requestWithBaseUrl(baseUrl, c -> c.request(request, core));
+    request.setBasePath(baseUrl);
+    return client.request(request, core);
   }
 }

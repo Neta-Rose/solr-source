@@ -3,6 +3,7 @@ package com.example.solr.reindex;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 
 final class Sleeps {
 
@@ -12,7 +13,7 @@ final class Sleeps {
 
   static void sleep(Duration duration) {
     try {
-      Thread.sleep(duration.toMillis());
+      TimeUnit.NANOSECONDS.sleep(duration.toNanos());
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new CancellationException("Interrupted");

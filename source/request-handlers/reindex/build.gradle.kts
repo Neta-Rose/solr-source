@@ -64,12 +64,6 @@ val solr9TestRuns = listOf(libs.versions.solr9.asProvider(), libs.versions.solr9
         useJUnitPlatform()
         maxHeapSize = "3g"
         shouldRunAfter(tasks.named("integrationTest"))
-        jvmArgs("-Djava.security.egd=file:/dev/./urandom")
-        systemProperty("jqwik.database", layout.buildDirectory.file("jqwik-database").get().asFile.path)
-        testLogging {
-            events("failed")
-            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
-        }
     }
 }
 
@@ -78,10 +72,15 @@ val solr9Jar by tasks.registering(Jar::class) {
     from(solr9.output)
 }
 
+val collectSolr9PluginJars by tasks.registering(Copy::class) {
+    from(solr9Jar)
+    into(rootProject.layout.buildDirectory.dir("jars-solr9"))
+}
+
 tasks.named("check") {
     dependsOn(solr9TestRuns)
 }
 
 tasks.named("assemble") {
-    dependsOn(solr9Jar)
+    dependsOn(collectSolr9PluginJars)
 }
