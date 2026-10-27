@@ -72,7 +72,7 @@ val solr9Jar by tasks.registering(Jar::class) {
     from(solr9.output)
 }
 
-val collectSolr9PluginJars by tasks.registering(Copy::class) {
+val collectSolr9PluginJars by tasks.registering(Sync::class) {
     from(solr9Jar)
     into(rootProject.layout.buildDirectory.dir("jars-solr9"))
 }
