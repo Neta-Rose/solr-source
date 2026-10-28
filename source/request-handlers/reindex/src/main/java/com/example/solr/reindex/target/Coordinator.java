@@ -143,6 +143,7 @@ public final class Coordinator implements Runnable {
       } finally {
         restoreFollowers(dropped);
       }
+      awaitConsistentReplicas();
       if (fresh) {
         long copied =
             pins.values().stream().anyMatch(Pin::nested)
