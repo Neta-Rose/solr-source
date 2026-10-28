@@ -19,18 +19,16 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import org.apache.solr.client.solrj.SolrRequest;
-import org.apache.solr.client.solrj.request.QueryRequest;
 import org.apache.solr.client.solrj.request.UpdateRequest;
 import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.CursorMarkParams;
+import org.apache.solr.common.params.MapSolrParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.SolrParams;
 import org.apache.solr.common.params.UpdateParams;
-import org.apache.solr.common.util.NamedList;
 import org.apache.solr.schema.IndexSchema;
 
 /**
@@ -67,17 +65,17 @@ public final class Worker implements Runnable {
           params.get("cursor", CursorMarkParams.CURSOR_MARK_START));
     }
 
-    public ModifiableSolrParams toParams() {
-      ModifiableSolrParams params = new ModifiableSolrParams();
-      params.set("job", job);
-      params.set("shard", shard);
-      params.set("baseUrl", baseUrl);
-      params.set("core", core);
-      params.set("snapshot", snapshot);
-      params.set("nested", nested);
-      params.set("fresh", fresh);
-      params.set("cursor", cursor);
-      return params;
+    public SolrParams toParams() {
+      return new MapSolrParams(
+          Map.of(
+              "job", job,
+              "shard", shard,
+              "baseUrl", baseUrl,
+              "core", core,
+              "snapshot", snapshot,
+              "nested", String.valueOf(nested),
+              "fresh", String.valueOf(fresh),
+              "cursor", cursor));
     }
   }
 
@@ -173,7 +171,7 @@ public final class Worker implements Runnable {
     params.set(CursorMarkParams.CURSOR_MARK_PARAM, mark);
     params.set(CommonParams.DISTRIB, false);
     QueryResponse page =
-        query(source.post(assignment.baseUrl(), assignment.core(), HANDLER, params));
+        Cluster.response(source.post(assignment.baseUrl(), assignment.core(), HANDLER, params));
     count("read", page.getResults().size());
     return page;
   }
@@ -241,9 +239,7 @@ public final class Worker implements Runnable {
             + schema.getUniqueKeyField().getName()
             + " separator=$reindex.separator v=$reindex.ids}");
     params.set(CommonParams.ROWS, page.size());
-    return query(target.call(collection, new QueryRequest(params, SolrRequest.METHOD.POST)))
-        .getResults()
-        .stream()
+    return target.query(collection, params).getResults().stream()
         .collect(Collectors.toMap(this::id, Function.identity()));
   }
 
@@ -338,12 +334,6 @@ public final class Worker implements Runnable {
     return doc.getFieldValue(NEWER + i) instanceof Number n
         ? n.doubleValue()
         : Double.NEGATIVE_INFINITY;
-  }
-
-  private static QueryResponse query(NamedList<Object> response) {
-    QueryResponse query = new QueryResponse();
-    query.setResponse(response);
-    return query;
   }
 
   private void count(String name, long n) {

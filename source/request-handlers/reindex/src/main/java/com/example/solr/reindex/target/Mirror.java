@@ -1,6 +1,5 @@
 package com.example.solr.reindex.target;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -15,13 +14,15 @@ import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.cloud.Slice;
+import org.apache.solr.common.params.MapSolrParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 
 /**
  * Mirror mode: every target shard leader pulls the matching source shard's index files through Solr
- * replication (fetchindex), then its replicas recover from it. Nothing is re-analyzed. Needs the
- * same shard layout on both sides and the source nodes in the target's URL allow-list.
+ * replication (fetchindex), then its replicas recover from it. Nothing is re-analyzed. Needs an
+ * idle, empty target with the source's shard layout, and the source nodes in the target's URL
+ * allow-list.
  */
 final class Mirror {
 
@@ -35,34 +36,30 @@ final class Mirror {
     return ranges(source).equals(ranges(target));
   }
 
-  Map<String, Object> run() {
+  Map<String, ?> run() {
     DocCollection source = job.sourceCollection();
-    DocCollection target = job.targetCollection();
-    job.require(
-        job.count(job.local(), job.collection(), "*:*", List.of()) == 0,
-        "mirror needs an empty target");
+    job.require(job.count(job.local(), "*:*") == 0, "mirror needs an empty target");
     CompletableFuture.allOf(
-            target.getActiveSlices().stream()
+            job.targetCollection().getActiveSlices().stream()
                 .map(slice -> job.async(() -> fetch(slice.getLeader(), leaderFor(source, slice))))
                 .toArray(CompletableFuture[]::new))
         .join();
     job.local().call(job.collection(), CollectionAdminRequest.reloadCollection(job.collection()));
     if (job.request().scoped()) {
-      UpdateRequest delete = new UpdateRequest();
-      delete.deleteByQuery("*:* -(" + scopeQuery() + ")");
-      delete.setAction(UpdateRequest.ACTION.COMMIT, true, true);
-      job.local().call(job.collection(), delete);
+      UpdateRequest delete = new UpdateRequest().deleteByQuery("*:* -(" + scopeQuery() + ")");
+      job.local().call(job.collection(), delete.setAction(UpdateRequest.ACTION.COMMIT, true, true));
     }
     job.targetCollection().getActiveSlices().stream()
         .flatMap(slice -> slice.getReplicas().stream().filter(r -> !r.equals(slice.getLeader())))
         .filter(replica -> replica.getType() != Replica.Type.PULL)
         .forEach(this::recover);
     job.awaitConsistentReplicas();
-    return Map.of("documents", job.count(job.local(), job.collection(), "*:*", List.of()));
+    return Map.of("documents", job.count(job.local(), "*:*"));
   }
 
+  /** Starts fetchindex on the target leader and waits for its replication counters to move. */
   private void fetch(Replica leader, Replica from) {
-    NamedList<?> before = replication(leader, "details");
+    NamedList<?> before = details(leader);
     ModifiableSolrParams params = new ModifiableSolrParams();
     params.set("command", "fetchindex");
     params.set("leaderUrl", from.getCoreUrl());
@@ -75,20 +72,24 @@ final class Mirror {
     job.local().post(leader, "/replication", params);
     job.poll(
         () -> {
-          NamedList<?> now = replication(leader, "details");
+          NamedList<?> now = details(leader);
           if (times(now, "timesFailed") > times(before, "timesFailed")) {
             throw new SolrException(
                 ErrorCode.SERVER_ERROR, "fetchindex failed on " + leader.getCoreName());
           }
           return times(now, "timesIndexReplicated") > times(before, "timesIndexReplicated")
-              && "false".equals(follower(now).get("isReplicating"));
-        });
+              && "false".equals(String.valueOf(now.get("isReplicating")));
+        },
+        () -> {});
   }
 
-  private NamedList<?> replication(Replica replica, String command) {
-    ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("command", command);
-    return job.local().post(replica, "/replication", params);
+  private NamedList<?> details(Replica replica) {
+    NamedList<?> details =
+        (NamedList<?>)
+            job.local()
+                .post(replica, "/replication", new MapSolrParams(Map.of("command", "details")))
+                .get("details");
+    return Optional.ofNullable((NamedList<?>) details.get("follower")).orElseGet(NamedList::new);
   }
 
   private void recover(Replica replica) {
@@ -114,19 +115,13 @@ final class Mirror {
   private static List<String> ranges(DocCollection collection) {
     return collection.getActiveSlices().stream()
         .map(slice -> String.valueOf(slice.getRange()))
-        .sorted(Comparator.naturalOrder())
+        .sorted()
         .toList();
   }
 
-  private static NamedList<?> follower(NamedList<?> details) {
-    return Optional.ofNullable(
-            (NamedList<?>) ((NamedList<?>) details.get("details")).get("follower"))
-        .orElseGet(NamedList::new);
-  }
-
-  private static int times(NamedList<?> details, String key) {
-    return Optional.ofNullable(follower(details).get(key))
-        .map(value -> Integer.parseInt(value.toString()))
+  private static int times(NamedList<?> follower, String key) {
+    return Optional.ofNullable(follower.get(key))
+        .map(v -> Integer.parseInt(v.toString()))
         .orElse(0);
   }
 }

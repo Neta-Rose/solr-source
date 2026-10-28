@@ -8,7 +8,6 @@ import com.example.solr.reindex.cluster.Clusters.Credentials;
 import com.example.solr.reindex.cluster.Clusters.Source;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,16 +19,16 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
-import org.apache.solr.client.solrj.request.QueryRequest;
 import org.apache.solr.client.solrj.request.UpdateRequest;
-import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.CommonParams;
+import org.apache.solr.common.params.MapSolrParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.schema.IndexSchema;
@@ -43,7 +42,8 @@ public final class Coordinator implements Runnable {
 
   private static final Duration POLL = Duration.ofSeconds(1);
   private static final Duration REPLICA_WAIT = Duration.ofMinutes(30);
-  private static final Duration LEASE = Duration.ofMinutes(10);
+  private static final String LEASE_SECONDS = "600";
+  private static final String ROOTS_ONLY = "-" + IndexSchema.NEST_PATH_FIELD_NAME + ":*";
 
   private record Pin(Replica replica, String snapshot, boolean nested, List<?> unreadable) {}
 
@@ -56,6 +56,7 @@ public final class Coordinator implements Runnable {
   private final Cluster source;
   private final Map<String, Object> previous;
   private final Map<String, Object> record = new LinkedHashMap<>();
+  private final Map<String, Map<String, Object>> shards = new LinkedHashMap<>();
 
   public Coordinator(
       ReindexNode node,
@@ -71,7 +72,7 @@ public final class Coordinator implements Runnable {
     this.source = node.clusters().connect(sourceSpec);
     this.previous = previous.orElse(Map.of());
     require(
-        !(sourceSpec.zkHost().isEmpty() && sourceCollectionName().equals(collection)),
+        sourceSpec.zkHost().isPresent() || !request.sourceCollection(collection).equals(collection),
         "source and target are the same collection");
   }
 
@@ -85,6 +86,7 @@ public final class Coordinator implements Runnable {
     record.put("mode", request.mode().name());
     record.put("request", request.toMap());
     record.put("started", Instant.now().toString());
+    record.put("shards", shards);
     node.jobs().save(collection, record);
     node.executor().execute(this);
     return id;
@@ -98,9 +100,10 @@ public final class Coordinator implements Runnable {
       if (mirror && !Mirror.sameLayout(sourceCollection(), targetCollection())) {
         record.put("fallback", "the shard layouts differ, so mirror runs as reprocess");
       }
-      Map<String, Object> result =
-          mirror && !record.containsKey("fallback") ? new Mirror(this).run() : copy();
-      finish("SUCCEEDED", result, "");
+      finish(
+          "SUCCEEDED",
+          mirror && !record.containsKey("fallback") ? new Mirror(this).run() : copy(),
+          "");
     } catch (CancellationException e) {
       finish("ABORTED", Map.of(), "");
     } catch (RuntimeException e) {
@@ -110,20 +113,17 @@ public final class Coordinator implements Runnable {
     }
   }
 
-  private Map<String, Object> copy() {
+  private Map<String, ?> copy() {
     boolean fresh = request.mode() != Mode.REPAIR && !request.resume();
-    if (fresh) {
-      require(count(local, collection, "*:*", List.of()) == 0, "reprocess needs an empty target");
-    }
+    require(!fresh || count(local, "*:*") == 0, "reprocess needs an empty target");
+    List<Slice> slices = List.copyOf(sourceCollection().getActiveSlices());
     Map<String, Pin> pins = new LinkedHashMap<>();
     try {
-      List<Slice> slices = new ArrayList<>(sourceCollection().getActiveSlices());
-      for (int i = 0; i < slices.size(); i++) {
-        pins.put(slices.get(i).getName(), pin(slices.get(i), i));
-      }
+      IntStream.range(0, slices.size())
+          .forEach(i -> pins.put(slices.get(i).getName(), pin(slices.get(i), i)));
       pins.values().stream()
-          .filter(pin -> request.mode() != Mode.REPAIR && !request.allowLossy())
           .flatMap(pin -> pin.unreadable().stream())
+          .filter(field -> request.mode() != Mode.REPAIR && !request.allowLossy())
           .findAny()
           .ifPresent(
               field -> {
@@ -133,9 +133,9 @@ public final class Coordinator implements Runnable {
                         + field
                         + " is neither stored nor docValues; set allowLossy=true");
               });
-      long expected = pins.values().stream().mapToLong(this::scopeCount).sum();
+      long expected = fresh ? pins.values().stream().mapToLong(this::scopeCount).sum() : 0;
       List<Map<String, Object>> dropped =
-          request.rebuildReplicas() && fresh ? dropFollowers() : List.of();
+          fresh && request.rebuildReplicas() ? dropFollowers() : List.of();
       try {
         runWorkers(pins, fresh);
         local.call(
@@ -144,8 +144,10 @@ public final class Coordinator implements Runnable {
         restoreFollowers(dropped);
       }
       if (fresh) {
-        boolean nested = pins.values().stream().anyMatch(Pin::nested);
-        long copied = count(local, collection, "*:*", nested ? List.of(rootsOnly()) : List.of());
+        long copied =
+            pins.values().stream().anyMatch(Pin::nested)
+                ? count(local, "*:*", ROOTS_ONLY)
+                : count(local, "*:*");
         require(
             copied == expected, "verification failed: expected " + expected + ", found " + copied);
       }
@@ -177,38 +179,38 @@ public final class Coordinator implements Runnable {
           local.post(runner, Worker.HANDLER, params);
           assigned.put(shard, runner);
         });
-    Map<String, Object> shards = new LinkedHashMap<>();
-    record.put("shards", shards);
+    Runnable abortAll =
+        () -> assigned.forEach((shard, runner) -> workerCommand(runner, shard, "work.abort"));
     poll(
         () -> {
           assigned.forEach(
               (shard, runner) -> {
-                if (!shards.containsKey(shard) || "RUNNING".equals(state(shards.get(shard)))) {
+                if (!shards.containsKey(shard)
+                    || "RUNNING".equals(shards.get(shard).get(JobState.STATE))) {
                   shards.put(shard, workerStatus(runner, shard));
                 }
               });
           node.jobs().save(collection, record);
-          List<String> states = shards.values().stream().map(Coordinator::state).toList();
+          List<Object> states = shards.values().stream().map(s -> s.get(JobState.STATE)).toList();
           if (states.contains("FAILED") || states.contains("ABORTED")) {
-            assigned.forEach((shard, runner) -> workerCommand(runner, shard, "work.abort"));
+            abortAll.run();
             throw new SolrException(ErrorCode.SERVER_ERROR, "A worker failed: " + shards);
           }
-          return states.stream().allMatch("DONE"::equals);
+          return states.size() == assigned.size() && states.stream().allMatch("DONE"::equals);
         },
-        () -> assigned.forEach((shard, runner) -> workerCommand(runner, shard, "work.abort")));
+        abortAll);
   }
 
   private Pin pin(Slice slice, int index) {
     List<Replica> replicas =
-        slice.getReplicas().stream()
-            .filter(r -> r.isActive(source.liveNodes()))
-            .collect(Collectors.toList());
+        slice.getReplicas().stream().filter(r -> r.isActive(source.liveNodes())).toList();
     require(!replicas.isEmpty(), "No active replica for source shard " + slice.getName());
     Replica replica = replicas.get(index % replicas.size());
-    ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("command", "snapshot.pin");
-    params.set("lease", String.valueOf(LEASE.toSeconds()));
-    NamedList<Object> pinned = source.post(replica, Worker.HANDLER, params);
+    NamedList<Object> pinned =
+        source.post(
+            replica,
+            Worker.HANDLER,
+            new MapSolrParams(Map.of("command", "snapshot.pin", "lease", LEASE_SECONDS)));
     return new Pin(
         replica,
         (String) pinned.get("snapshot"),
@@ -218,12 +220,12 @@ public final class Coordinator implements Runnable {
 
   private void unpin(Pin pin) {
     try {
-      ModifiableSolrParams params = new ModifiableSolrParams();
-      params.set("command", "snapshot.release");
-      params.set("snapshot", pin.snapshot());
-      source.post(pin.replica(), Worker.HANDLER, params);
+      source.post(
+          pin.replica(),
+          Worker.HANDLER,
+          new MapSolrParams(Map.of("command", "snapshot.release", "snapshot", pin.snapshot())));
     } catch (RuntimeException e) {
-      record.put("warning", "Could not release a source snapshot; it expires on its own");
+      record.put("warning", "A source snapshot was not released; it expires on its own");
     }
   }
 
@@ -234,13 +236,13 @@ public final class Coordinator implements Runnable {
     params.set(CommonParams.Q, request.query());
     request.filters().forEach(filter -> params.add(CommonParams.FQ, filter));
     if (pin.nested()) {
-      params.add(CommonParams.FQ, rootsOnly());
+      params.add(CommonParams.FQ, ROOTS_ONLY);
     }
     params.set(CommonParams.ROWS, 0);
     params.set(CommonParams.DISTRIB, false);
-    QueryResponse response = new QueryResponse();
-    response.setResponse(source.post(pin.replica(), Worker.HANDLER, params));
-    return response.getResults().getNumFound();
+    return Cluster.response(source.post(pin.replica(), Worker.HANDLER, params))
+        .getResults()
+        .getNumFound();
   }
 
   private List<Map<String, Object>> dropFollowers() {
@@ -293,19 +295,18 @@ public final class Coordinator implements Runnable {
     poll(
         () -> {
           require(System.nanoTime() < deadline, "replicas did not catch up within " + REPLICA_WAIT);
-          DocCollection target = targetCollection();
-          return target.getActiveSlices().stream()
+          return targetCollection().getActiveSlices().stream()
               .allMatch(
-                  slice ->
-                      slice.getReplicas().stream()
-                          .allMatch(
-                              r ->
-                                  r.isActive(local.liveNodes())
-                                      && coreCount(r) == coreCount(slice.getLeader())));
+                  slice -> {
+                    long leader = coreCount(slice.getLeader());
+                    return slice.getReplicas().stream()
+                        .allMatch(r -> r.isActive(local.liveNodes()) && coreCount(r) == leader);
+                  });
         },
         () -> {});
   }
 
+  /** Repeats until done, checking for an abort request between rounds. */
   void poll(BooleanSupplier done, Runnable onAbort) {
     while (!done.getAsBoolean()) {
       if (node.jobs().abortRequested(collection)) {
@@ -321,22 +322,16 @@ public final class Coordinator implements Runnable {
     }
   }
 
-  void poll(BooleanSupplier done) {
-    poll(done, () -> {});
-  }
-
   CompletableFuture<Void> async(Runnable task) {
     return CompletableFuture.runAsync(task, node.executor());
   }
 
-  long count(Cluster cluster, String target, String query, List<String> filters) {
+  long count(Cluster cluster, String query, String... filters) {
     ModifiableSolrParams params = new ModifiableSolrParams();
     params.set(CommonParams.Q, query);
-    filters.forEach(filter -> params.add(CommonParams.FQ, filter));
+    params.set(CommonParams.FQ, filters);
     params.set(CommonParams.ROWS, 0);
-    QueryResponse response = new QueryResponse();
-    response.setResponse(cluster.call(target, new QueryRequest(params)));
-    return response.getResults().getNumFound();
+    return cluster.query(collection, params).getResults().getNumFound();
   }
 
   void require(boolean condition, String message) {
@@ -346,12 +341,11 @@ public final class Coordinator implements Runnable {
   }
 
   DocCollection sourceCollection() {
+    String name = request.sourceCollection(collection);
     return source
-        .collection(sourceCollectionName())
+        .collection(name)
         .orElseThrow(
-            () ->
-                new SolrException(
-                    ErrorCode.BAD_REQUEST, "No source collection " + sourceCollectionName()));
+            () -> new SolrException(ErrorCode.BAD_REQUEST, "No source collection " + name));
   }
 
   DocCollection targetCollection() {
@@ -382,20 +376,18 @@ public final class Coordinator implements Runnable {
         : cause.getMessage() + " (" + SolrException.getRootCause(cause) + ")";
   }
 
-  private String sourceCollectionName() {
-    return request.sourceCollection(collection);
-  }
-
   private long coreCount(Replica replica) {
-    ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set(CommonParams.Q, "*:*");
-    params.set(CommonParams.ROWS, 0);
-    params.set(CommonParams.DISTRIB, false);
-    QueryResponse response = new QueryResponse();
-    response.setResponse(local.call(replica, new QueryRequest(params)));
-    return response.getResults().getNumFound();
+    return local
+        .query(
+            replica,
+            new MapSolrParams(
+                Map.of(
+                    CommonParams.Q, "*:*", CommonParams.ROWS, "0", CommonParams.DISTRIB, "false")))
+        .getResults()
+        .getNumFound();
   }
 
+  /** One active target core per node, so workers spread over every target node. */
   private List<Replica> runners() {
     return targetCollection().getActiveSlices().stream()
         .flatMap(slice -> slice.getReplicas().stream())
@@ -419,18 +411,17 @@ public final class Coordinator implements Runnable {
   }
 
   private NamedList<Object> workerCommand(Replica runner, String shard, String command) {
-    ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("command", command);
-    params.set("job", id);
-    params.set("shard", shard);
-    return local.post(runner, Worker.HANDLER, params);
+    return local.post(
+        runner,
+        Worker.HANDLER,
+        new MapSolrParams(Map.of("command", command, "job", id, "shard", shard)));
   }
 
   private String resumeCursor(String shard) {
     return Optional.of(previous)
         .filter(p -> request.resume())
         .map(p -> (Map<?, ?>) p.get("shards"))
-        .map(shards -> (Map<?, ?>) shards.get(shard))
+        .map(previousShards -> (Map<?, ?>) previousShards.get(shard))
         .map(status -> (String) status.get("cursor"))
         .orElse("*");
   }
@@ -440,24 +431,18 @@ public final class Coordinator implements Runnable {
     return (List<Map<String, Object>>) previous.getOrDefault("dropped", List.of());
   }
 
-  private Map<String, Object> totals() {
-    Map<String, Object> totals = new LinkedHashMap<>();
-    ((Map<?, ?>) record.getOrDefault("shards", Map.of()))
-        .values()
-        .forEach(
-            status ->
-                ((Map<?, ?>) status)
-                    .forEach(
-                        (key, value) -> {
-                          if (value instanceof Number n) {
-                            totals.merge(
-                                (String) key, n.longValue(), (a, b) -> (Long) a + (Long) b);
-                          }
-                        }));
-    return totals;
+  private Map<String, Long> totals() {
+    return shards.values().stream()
+        .flatMap(status -> status.entrySet().stream())
+        .filter(entry -> entry.getValue() instanceof Number)
+        .collect(
+            Collectors.groupingBy(
+                Map.Entry::getKey,
+                LinkedHashMap::new,
+                Collectors.summingLong(entry -> ((Number) entry.getValue()).longValue())));
   }
 
-  private void finish(String state, Map<String, Object> result, String error) {
+  private void finish(String state, Map<String, ?> result, String error) {
     record.put(JobState.STATE, state);
     record.put("result", result);
     record.put("finished", Instant.now().toString());
@@ -465,13 +450,5 @@ public final class Coordinator implements Runnable {
       record.put("error", error);
     }
     node.jobs().save(collection, record);
-  }
-
-  private static String state(Object status) {
-    return (String) ((Map<?, ?>) status).get(JobState.STATE);
-  }
-
-  private static String rootsOnly() {
-    return "-" + IndexSchema.NEST_PATH_FIELD_NAME + ":*";
   }
 }

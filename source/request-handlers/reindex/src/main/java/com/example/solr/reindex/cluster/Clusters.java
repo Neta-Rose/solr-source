@@ -16,6 +16,8 @@ import org.apache.solr.client.solrj.impl.CloudHttp2SolrClient;
 import org.apache.solr.client.solrj.impl.CloudSolrClient;
 import org.apache.solr.client.solrj.impl.HttpSolrClientBase;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
+import org.apache.solr.client.solrj.request.QueryRequest;
+import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.DocCollection;
@@ -73,6 +75,20 @@ public final class Clusters implements Closeable {
           core,
           new GenericSolrRequest(SolrRequest.METHOD.POST, path, params)
               .setRequiresCollection(true));
+    }
+
+    public QueryResponse query(String collection, SolrParams params) {
+      return response(call(collection, new QueryRequest(params, SolrRequest.METHOD.POST)));
+    }
+
+    public QueryResponse query(Replica replica, SolrParams params) {
+      return response(call(replica, new QueryRequest(params, SolrRequest.METHOD.POST)));
+    }
+
+    public static QueryResponse response(NamedList<Object> raw) {
+      QueryResponse response = new QueryResponse();
+      response.setResponse(raw);
+      return response;
     }
 
     public NamedList<Object> call(String collection, SolrRequest<?> request) {
