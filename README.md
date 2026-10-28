@@ -226,6 +226,16 @@ its node died), per-shard progress and cursors, and totals (`read`, `written`; f
   ZooKeeper, and workers stop on their own if their coordinator dies.
 - `start`, `abort` and the node-to-node commands need collection-admin rights; `status` needs read.
 
+**Performance.** 1M documents, two 2-node clusters (4 shards x 2 replicas each side) on one
+4-core, 16 GB machine, warm caches; wall-clock until every target replica has caught up:
+
+| Job | Time | Alternative |
+|---|---|---|
+| `mirror` | 13-17 s | `BACKUP` + `RESTORE` 21 s, same cluster only |
+| `reprocess` | 164 s | hand-written parallel cursorMark copy 173 s; `REINDEXCOLLECTION` 945 s |
+| `reprocess&rebuildReplicas=true` | 87 s | |
+| `repair` of a 10% window with 2,000 damaged documents | 8 s, wrote exactly 2,000 | a full `reprocess` 164 s |
+
 **Limits.**
 - `mirror` needs an idle, empty target: writes made during the fetch are lost. A scoped mirror
   copies the shards, then deletes what is out of scope.
