@@ -18,17 +18,11 @@ val integrationTestSolr9 by sourceSets.creating {
 }
 
 dependencies {
-    compileOnly(libs.lombok)
-    annotationProcessor(libs.lombok)
     compileOnly(libs.solr.solrj.jetty)
-    compileOnly(libs.lucene.misc)
     compileOnly(libs.jakarta.servlet.api)
     "integrationTestImplementation"(libs.solr.solrj.jetty)
 
-    "solr9CompileOnly"(libs.lombok)
-    "solr9AnnotationProcessor"(libs.lombok)
     "solr9CompileOnly"(libs.solr9.core)
-    "solr9CompileOnly"(libs.lucene9.misc)
     "solr9CompileOnly"(libs.javax.servlet.api)
 
     "integrationTestSolr9Implementation"(platform(libs.junit.bom))

@@ -2,155 +2,139 @@ package com.example.solr.reindex;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.io.IOException;
-import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.solr.client.solrj.SolrClient;
 import org.apache.solr.client.solrj.SolrRequest;
+import org.apache.solr.client.solrj.impl.HttpJdkSolrClient;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
 import org.apache.solr.client.solrj.request.QueryRequest;
+import org.apache.solr.client.solrj.request.UpdateRequest;
 import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.cloud.MiniSolrCloudCluster;
 import org.apache.solr.common.SolrDocument;
-import org.apache.solr.common.SolrDocumentList;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
-import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.NamedList;
-import org.apache.solr.core.CoreContainer;
-import org.apache.solr.core.SolrCore;
-import org.apache.solr.embedded.JettySolrRunner;
 
+/** A MiniSolrCloudCluster with the reindex config set, plus the calls the tests make on it. */
 final class Cluster {
 
   static final String CONFIG = "reindex";
 
-  private final Path home;
-  private final MiniSolrCloudCluster cluster;
+  final MiniSolrCloudCluster solr;
+  private final String user;
+  private final String password;
 
-  private Cluster(Path home, MiniSolrCloudCluster cluster) {
-    this.home = home;
-    this.cluster = cluster;
+  private Cluster(MiniSolrCloudCluster solr, String user, String password) {
+    this.solr = solr;
+    this.user = user;
+    this.password = password;
   }
 
   static Cluster start(int nodes) throws Exception {
-    Path home = Files.createTempDirectory("reindex-cluster");
-    return new Cluster(
-        home, new MiniSolrCloudCluster.Builder(nodes, home).addConfig(CONFIG, configSet()).build());
+    return start(nodes, null, null, null);
+  }
+
+  static Cluster start(int nodes, String securityJson, String user, String password)
+      throws Exception {
+    System.setProperty("solr.security.allow.urls.enabled", "false");
+    System.setProperty("solr.disable.allowUrls", "true");
+    MiniSolrCloudCluster.Builder builder =
+        new MiniSolrCloudCluster.Builder(nodes, Files.createTempDirectory("reindex"))
+            .addConfig(CONFIG, configSet());
+    if (securityJson != null) {
+      builder.withSecurityJson(securityJson);
+    }
+    return new Cluster(builder.build(), user, password);
+  }
+
+  static Path configSet() throws Exception {
+    return Path.of(Cluster.class.getResource("/reindex/conf").toURI());
+  }
+
+  static SolrInputDocument doc(int n) {
+    SolrInputDocument doc = new SolrInputDocument();
+    doc.setField("id", String.format("doc-%05d", n));
+    doc.setField("title", "title " + n);
+    doc.setField("body", "body of document " + n);
+    doc.setField("category", "c" + n % 7);
+    doc.setField("num", (long) n);
+    doc.setField("seq_l", 10L);
+    doc.setField("tags", List.of("t" + n % 3, "t" + n % 5));
+    if (n % 100 == 0) {
+      SolrInputDocument child = new SolrInputDocument();
+      child.setField("id", doc.getFieldValue("id") + "-child");
+      child.setField("title", "child of " + n);
+      doc.setField("replies", List.of(child));
+    }
+    return doc;
+  }
+
+  Cluster as(String otherUser, String otherPassword) {
+    return new Cluster(solr, otherUser, otherPassword);
   }
 
   String zkHost() {
-    return cluster.getZkServer().getZkAddress();
+    return solr.getZkServer().getZkAddress();
   }
 
-  SolrClient client() {
-    return cluster.getSolrClient();
+  void create(String collection, int shards, int nrt, int tlog) throws Exception {
+    process(CollectionAdminRequest.createCollection(collection, CONFIG, shards, nrt, tlog, 0));
+    solr.waitForActiveCollection(collection, shards, shards * (nrt + tlog));
   }
 
-  void create(String collection, int shards, int replicas) throws Exception {
-    create(collection, CONFIG, shards, replicas);
+  void index(String collection, List<SolrInputDocument> docs) throws Exception {
+    UpdateRequest update = new UpdateRequest();
+    update.add(docs);
+    update.setAction(UpdateRequest.ACTION.COMMIT, true, true);
+    process(update, collection);
   }
 
-  void create(String collection, String config, int shards, int replicas) throws Exception {
-    CollectionAdminRequest.createCollection(collection, config, shards, replicas).process(client());
-    cluster.waitForActiveCollection(collection, shards, shards * replicas);
-  }
-
-  void createWithTlogReplicas(String collection, int shards, int replicas) throws Exception {
-    CollectionAdminRequest.createCollection(collection, CONFIG, shards, 0, replicas, 0)
-        .process(client());
-    cluster.waitForActiveCollection(collection, shards, shards * replicas);
-  }
-
-  void createRoutedBy(String collection, int shards, String routeField) throws Exception {
-    CollectionAdminRequest.createCollection(collection, CONFIG, shards, 1)
-        .setRouterField(routeField)
-        .process(client());
-    cluster.waitForActiveCollection(collection, shards, shards);
-  }
-
-  void commit(String collection) throws Exception {
-    client().commit(collection);
-  }
-
-  void uploadVariant(String name, String extraField) throws Exception {
-    Path variant = Files.createTempDirectory(home, name);
-    try (var files = Files.walk(configSet())) {
-      for (Path file : files.toList()) {
-        Path copy = variant.resolve(configSet().relativize(file).toString());
-        if (Files.isDirectory(file)) {
-          Files.createDirectories(copy);
-        } else {
-          Files.copy(file, copy);
-        }
-      }
-    }
-    Path schema = variant.resolve("schema.xml");
-    Files.writeString(
-        schema, Files.readString(schema).replace("</schema>", extraField + "\n</schema>"));
-    cluster.uploadConfigSet(variant, name);
-  }
-
-  DocCollection state(String collection) {
-    return cluster.getZkStateReader().getClusterState().getCollection(collection);
-  }
-
-  void index(String collection, Collection<SolrInputDocument> docs) throws Exception {
-    List<SolrInputDocument> batch = new ArrayList<>();
-    for (SolrInputDocument doc : docs) {
-      batch.add(doc);
-      if (batch.size() == 1000) {
-        client().add(collection, batch);
-        batch = new ArrayList<>();
-      }
-    }
-    if (!batch.isEmpty()) {
-      client().add(collection, batch);
-    }
-    client().commit(collection);
-  }
-
-  void deleteByQuery(String collection, String query) throws Exception {
-    client().deleteByQuery(collection, query);
-    client().commit(collection);
+  void index(String collection, int from, int to) throws Exception {
+    index(collection, IntStream.range(from, to).mapToObj(Cluster::doc).toList());
   }
 
   long count(String collection, String query) throws Exception {
     ModifiableSolrParams params = new ModifiableSolrParams();
     params.set("q", query);
     params.set("rows", 0);
-    return client().query(collection, params).getResults().getNumFound();
+    return query(collection, params).getResults().getNumFound();
   }
 
-  Map<String, SolrDocument> documents(String collection, String query) throws Exception {
+  Map<String, Object> documents(String collection) throws Exception {
     ModifiableSolrParams params = new ModifiableSolrParams();
-    params.set("q", query);
+    params.set("q", "*:*");
+    params.set("fq", "-_nest_path_:*");
+    params.set("fl", "*,[child limit=-1]");
+    params.set("sort", "id asc");
     params.set("rows", 100_000);
-    params.set("fl", "*");
-    QueryResponse response = client().query(collection, params);
-    SolrDocumentList results = response.getResults();
-    Map<String, SolrDocument> byId = new TreeMap<>();
-    results.forEach(doc -> byId.put((String) doc.getFieldValue("id"), doc));
-    return byId;
+    Map<String, Object> docs = new TreeMap<>();
+    query(collection, params)
+        .getResults()
+        .forEach(doc -> docs.put((String) doc.getFieldValue("id"), plain(doc)));
+    return docs;
   }
 
-  Set<String> ids(String collection, String query) throws Exception {
-    return documents(collection, query).keySet().stream().collect(Collectors.toSet());
+  private static Object plain(Object value) {
+    if (value instanceof SolrDocument doc) {
+      Map<String, Object> fields = new TreeMap<>();
+      doc.forEach((name, v) -> fields.put(name, plain(v)));
+      fields.remove("_version_");
+      return fields;
+    }
+    return value instanceof List<?> list ? list.stream().map(Cluster::plain).toList() : value;
   }
 
   NamedList<Object> reindex(String collection, String... pairs) throws Exception {
@@ -158,162 +142,102 @@ final class Cluster {
     for (int i = 0; i < pairs.length; i += 2) {
       params.add(pairs[i], pairs[i + 1]);
     }
-    return client()
-        .request(
-            new GenericSolrRequest(SolrRequest.METHOD.POST, "/reindex", params)
-                .setRequiresCollection(true),
-            collection);
+    return process(
+        new GenericSolrRequest(SolrRequest.METHOD.POST, "/reindex", params)
+            .setRequiresCollection(true),
+        collection);
+  }
+
+  Map<String, Object> run(String collection, String... pairs) throws Exception {
+    List<String> start = new ArrayList<>(List.of(pairs));
+    start.addAll(List.of("command", "start"));
+    reindex(collection, start.toArray(String[]::new));
+    return await(collection);
+  }
+
+  Map<String, Object> await(String collection) throws Exception {
+    Instant deadline = Instant.now().plus(Duration.ofMinutes(3));
+    while (true) {
+      Map<String, Object> status = status(collection);
+      if (!"RUNNING".equals(status.get("state")) || Instant.now().isAfter(deadline)) {
+        return status;
+      }
+      Thread.sleep(200);
+    }
   }
 
   @SuppressWarnings("unchecked")
   Map<String, Object> status(String collection) throws Exception {
     Object status = reindex(collection, "command", "status").get("status");
-    return status instanceof NamedList<?> list
-        ? Rpc.map(list)
-        : (Map<String, Object>) Objects.requireNonNull(status);
-  }
-
-  Map<String, Object> await(String collection, Duration timeout) throws Exception {
-    Instant deadline = Instant.now().plus(timeout);
-    while (Instant.now().isBefore(deadline)) {
-      Map<String, Object> status = status(collection);
-      if (!"RUNNING".equals(status.get("state"))) {
-        return status;
-      }
-      Thread.sleep(200);
+    if (status instanceof NamedList<?> list) {
+      Map<String, Object> map = new LinkedHashMap<>();
+      list.forEach(map::put);
+      return map;
     }
-    throw new AssertionError("Reindex of " + collection + " did not finish: " + status(collection));
+    return (Map<String, Object>) status;
   }
 
-  Map<String, Object> run(String collection, String... pairs) throws Exception {
-    List<String> all = new ArrayList<>(List.of("command", "start"));
-    all.addAll(List.of(pairs));
-    reindex(collection, all.toArray(String[]::new));
-    return await(collection, Duration.ofMinutes(3));
-  }
-
-  static long result(Map<String, Object> status, String key) {
-    Object result = status.get("result");
-    @SuppressWarnings("unchecked")
-    Map<String, Object> map =
-        result instanceof NamedList<?> list ? Rpc.map(list) : (Map<String, Object>) result;
-    assertThat(map).as("result of %s", status).containsKey(key);
-    return ((Number) map.get(key)).longValue();
-  }
-
-  void assertReplicasHold(String collection, long expected) throws Exception {
-    DocCollection state = state(collection);
-    long total = 0;
-    for (Slice slice : state.getActiveSlices()) {
-      long perShard = -1;
-      for (var replica : slice.getReplicas()) {
-        ModifiableSolrParams params = new ModifiableSolrParams();
-        params.set("q", "*:*");
-        params.set("rows", 0);
-        params.set("distrib", false);
-        long found = queryCore(replica, params).getResults().getNumFound();
-        if (perShard < 0) {
-          perShard = found;
-        }
-        assertThat(found).as("replica %s", replica.getCoreName()).isEqualTo(perShard);
-      }
-      total += perShard;
-    }
-    assertThat(total).isEqualTo(expected);
-  }
-
-  void awaitReplicasHold(String collection, long expected) throws Exception {
+  void assertReplicasConsistent(String collection, long expected) throws Exception {
     Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
     while (true) {
       try {
-        assertReplicasHold(collection, expected);
+        checkReplicas(collection, expected);
         return;
       } catch (AssertionError e) {
         if (Instant.now().isAfter(deadline)) {
           throw e;
         }
-        Thread.sleep(200);
+        Thread.sleep(500);
       }
     }
   }
 
-  static QueryResponse queryCore(Replica replica, ModifiableSolrParams params) throws Exception {
-    QueryResponse response = new QueryResponse();
-    try (var client = Platform.httpClient().build()) {
-      response.setResponse(
-          Platform.request(
-              client, replica.getBaseUrl(), new QueryRequest(params), replica.getCoreName()));
+  private void checkReplicas(String collection, long expectedPerReplicaSet) throws Exception {
+    DocCollection state = solr.getZkStateReader().getClusterState().getCollection(collection);
+    long total = 0;
+    for (var slice : state.getActiveSlices()) {
+      List<Long> counts = new ArrayList<>();
+      for (Replica replica : slice.getReplicas()) {
+        ModifiableSolrParams params = new ModifiableSolrParams();
+        params.set("q", "*:*");
+        params.set("rows", 0);
+        params.set("distrib", false);
+        try (SolrClient core = new HttpJdkSolrClient.Builder(replica.getBaseUrl()).build()) {
+          QueryResponse response = new QueryResponse();
+          response.setResponse(
+              core.request(withAuth(new QueryRequest(params)), replica.getCoreName()));
+          counts.add(response.getResults().getNumFound());
+        }
+      }
+      assertThat(counts).as("replicas of %s", slice.getName()).containsOnly(counts.get(0));
+      total += counts.get(0);
     }
+    assertThat(total).isEqualTo(expectedPerReplicaSet);
+  }
+
+  void close() throws Exception {
+    solr.shutdown();
+  }
+
+  private QueryResponse query(String collection, ModifiableSolrParams params) throws Exception {
+    QueryResponse response = new QueryResponse();
+    response.setResponse(process(new QueryRequest(params), collection));
     return response;
   }
 
-  void assertNoLeftovers() throws Exception {
-    Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
-    while (true) {
-      List<String> leftovers = leftovers();
-      if (leftovers.isEmpty()) {
-        return;
-      }
-      if (Instant.now().isAfter(deadline)) {
-        assertThat(leftovers).as("reindex resources left behind").isEmpty();
-      }
-      Thread.sleep(200);
-    }
+  private NamedList<Object> process(SolrRequest<?> request) throws Exception {
+    return process(request, null);
   }
 
-  private List<String> leftovers() throws IOException {
-    List<String> leftovers = new ArrayList<>();
-    for (JettySolrRunner node : cluster.getJettySolrRunners()) {
-      CoreContainer container = node.getCoreContainer();
-      NodeServices services = NodeServices.of(container);
-      if (services.snapshots().pinnedCount() > 0) {
-        leftovers.add(node.getNodeName() + " pins " + services.snapshots().pinnedCount());
-      }
-      for (String name : container.getLoadedCoreNames()) {
-        try (SolrCore core = container.getCore(name)) {
-          if (core == null || services.tasks().busy(name)) {
-            continue;
-          }
-          String current = Path.of(core.getIndexDir()).getFileName().toString();
-          try (var entries = Files.list(Path.of(core.getDataDir()))) {
-            entries
-                .filter(Files::isDirectory)
-                .map(path -> path.getFileName().toString())
-                .filter(
-                    file ->
-                        file.startsWith("reindex-build.")
-                            || file.startsWith("reindex-staging-")
-                            || (file.startsWith("index.") && !file.equals(current)))
-                .forEach(file -> leftovers.add(name + "/" + file));
-          }
-          CopyLedger.jobs(core).forEach(job -> leftovers.add(name + "/ledger/" + job));
-        }
-      }
-    }
-    return leftovers;
+  private NamedList<Object> process(SolrRequest<?> request, String collection) throws Exception {
+    SolrClient client = solr.getSolrClient();
+    return client.request(withAuth(request), collection);
   }
 
-  void stop() throws Exception {
-    try {
-      cluster.shutdown();
-    } finally {
-      try (var files = Files.walk(home)) {
-        files.sorted(Comparator.reverseOrder()).forEach(Cluster::deleteQuietly);
-      }
+  private <T extends SolrRequest<?>> T withAuth(T request) {
+    if (user != null) {
+      request.setBasicAuthCredentials(user, password);
     }
-  }
-
-  private static void deleteQuietly(Path path) {
-    try {
-      Files.deleteIfExists(path);
-    } catch (IOException e) {
-      path.toFile().deleteOnExit();
-    }
-  }
-
-  static Path configSet() throws URISyntaxException {
-    return Path.of(
-        Objects.requireNonNull(Cluster.class.getClassLoader().getResource(CONFIG + "/conf"))
-            .toURI());
+    return request;
   }
 }

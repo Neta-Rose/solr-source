@@ -28,9 +28,7 @@
 
   <requestHandler name="/reindex" class="com.example.solr.reindex.ReindexHandler">
     <lst name="defaults">
-      <int name="threads">4</int>
       <int name="batchSize">200</int>
-      <int name="settleSeconds">1</int>
     </lst>
     <bool name="allowAdHocSources">true</bool>
   </requestHandler>

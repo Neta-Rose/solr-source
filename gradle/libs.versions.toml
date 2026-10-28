@@ -4,7 +4,6 @@ solr = "10.0.0"
 lucene = "10.3.2"
 solr9 = "9.10.0"
 solr9-latest = "9.11.0"
-lucene9 = "9.12.3"
 junit = "5.14.4"
 assertj = "3.27.7"
 jqwik = "1.10.2"
@@ -14,7 +13,6 @@ errorprone = "2.50.0"
 jmh = "1.37"
 jakarta-servlet = "6.0.0"
 javax-servlet = "4.0.9"
-lombok = "1.18.42"
 
 [libraries]
 solr-core = { module = "org.apache.solr:solr-core", version.ref = "solr" }
@@ -25,12 +23,9 @@ solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.
 solr9-core = { module = "org.apache.solr:solr-core", version.ref = "solr9" }
 solr9-solrj = { module = "org.apache.solr:solr-solrj", version.ref = "solr9" }
 solr9-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr9" }
-lucene9-misc = { module = "org.apache.lucene:lucene-misc", version.ref = "lucene9" }
-lucene-misc = { module = "org.apache.lucene:lucene-misc", version.ref = "lucene" }
 lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
-lombok = { module = "org.projectlombok:lombok", version.ref = "lombok" }
 jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
 asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
 errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }
