@@ -1,13 +1,13 @@
 [versions]
 java = "21"
-solr = "10.0.0"
-lucene = "10.3.2"
-junit = "5.14.4"
+solr = "10.1.0"
+lucene = "10.6.0"
+junit = "6.1.3"
 assertj = "3.27.7"
 jqwik = "1.10.2"
 asm = "9.11.1"
 googleJavaFormat = "1.35.0"
-errorprone = "2.50.0"
+errorprone = "2.51.0"
 jmh = "1.37"
 
 [libraries]
