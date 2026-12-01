@@ -1,0 +1,23 @@
+contexts:
+  available:
+    - name: prod
+      zk: zookeeper:2181/prod
+    - name: control
+      zk: zookeeper:2181/control
+    - name: version
+      zk: zookeeper:2181/version
+  current:
+    name: prod
+auth:
+  user: solr
+  password: solr
+parquet:
+  duckdb_init:
+    - SET extension_directory='/opt/duckdb/extensions'
+    - LOAD httpfs
+    - SET s3_endpoint='s3:8333'
+    - SET s3_url_style='path'
+    - SET s3_use_ssl=false
+    - SET s3_region='us-east-1'
+    - SET s3_access_key_id='demo'
+    - SET s3_secret_access_key='demo'

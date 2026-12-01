@@ -1,0 +1,7 @@
+<dataConfig>
+  <document>
+    <entity name="source" processor="SolrEntityProcessor" cursorMark="true" query="*:*" rows="1000"
+            url="${dataimporter.request.url}" qt="${dataimporter.request.qt}" fl="${dataimporter.request.fl}"
+            sort="${dataimporter.request.sort}" fq="${dataimporter.request.fqs}"/>
+  </document>
+</dataConfig>

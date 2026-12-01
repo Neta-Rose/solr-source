@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="ASchema" version="1.7">
+    <uniqueKey>item_id</uniqueKey>
+    <field name="item_id" type="string" indexed="true" stored="true" required="true" multiValued="false"/>
+    <field name="_version_" type="long" indexed="false" stored="false"/>
+
+    <field name="first_timestamp" type="date" indexed="true" stored="true" default="NOW/SECOND" multiValued="true"/>
+    <field name="timestamp" type="date" indexed="true" stored="true" default="NOW/SECOND" multiValued="false"/>
+    <field name="Date_Time_Now_tdt" type="date" indexed="true" stored="true" default="NOW/SECOND" multiValued="false"/>
+    <field name="AUTH_is" type="string" indexed="true" stored="true" multiValued="true"/>
+
+    <field name="catchall_metadata" type="text" indexed="true" stored="false" multiValued="true" omitNorms="true"/>
+    <field name="catchall_metadata_en" type="text_morph_en" indexed="true" stored="false" multiValued="true" omitNorms="true"/>
+    <field name="catchall_text" type="text" indexed="true" stored="false" multiValued="true" omitNorms="true"/>
+    <field name="catchall_text_sc" type="text_special" indexed="true" stored="false" multiValued="true" omitNorms="true"/>
+    <field name="catchall_text_routed" type="routed_catchall_text" indexed="false" stored="false"/>
+    <field name="catchall_text_ex" type="text_general_exact" indexed="false" stored="false" multiValued="true" omitNorms="true"/>
+    <field name="catchall_str" type="string_lowercase_non_dv" indexed="true" stored="false" multiValued="true"/>
+
+    <field name="DOC_BODY_catchall" type="multi_text_body" indexed="true" stored="false" multiValued="true"/>
+    <field name="DOC_BODY_sc_catchall" type="multi_text_body_special" indexed="true" stored="false" multiValued="true"/>
+    <field name="DOC_BODY_routed_catchall" type="routed_text_body" indexed="false" stored="false"/>
+    <field name="DOC_BODY_ex_catchall" type="text_body_exact" indexed="false" stored="false" multiValued="true"/>
+    <field name="DOC_BODY_en_catchall" type="multi_text_body_morph_en" indexed="true" stored="false" multiValued="true"/>
+
+    <field name="DOC_BODY_tt" type="text_body_special" indexed="false" stored="true" multiValued="true"/>
+    <field name="DOC_BODY_xxx" type="text_xxx_special" indexed="false" stored="true" multiValued="true"/>
+
+    <field name="title_txt" type="text" indexed="true" stored="true" multiValued="true"/>
+    <field name="description_Txt" type="text" indexed="true" stored="true" multiValued="true"/>
+
+
+    <dynamicField name="*_i" type="int" indexed="true" stored="true"/>
+    <dynamicField name="*_s" type="string_lowercase_dv" indexed="true" stored="true"/>
+    <dynamicField name="*_ss" type="string_lowercase_dv" indexed="true" stored="true" multiValued="true"/>
+    <dynamicField name="*_l" type="long" indexed="true" stored="true"/>
+
+    <!-- when querying over an Alias on solrconfig.xml parameters get merged. this created an undefined field error
+    on DOC_BODY_tt_sc which is B collection only fields. we cant add an alias to solve that because B already have
+    catchall -> tt alias and it will create circular alias definition, so a dynamic field of ignored is necessary
+    -->
+    <dynamicField name="*_sc" type="ignored"/>
+
+    <copyField dest="catchall_text" source="*_txt"/>

@@ -2,6 +2,9 @@
 java = "21"
 solr = "10.0.0"
 lucene = "10.3.2"
+solr9 = "9.10.0"
+duckdb = "2.0.0.1"
+solr9-latest = "9.11.0"
 junit = "5.14.4"
 assertj = "3.27.7"
 jqwik = "1.10.2"
@@ -9,10 +12,19 @@ asm = "9.11.1"
 googleJavaFormat = "1.35.0"
 errorprone = "2.50.0"
 jmh = "1.37"
+jakarta-servlet = "6.0.0"
+javax-servlet = "4.0.9"
 
 [libraries]
 solr-core = { module = "org.apache.solr:solr-core", version.ref = "solr" }
+solr-solrj-jetty = { module = "org.apache.solr:solr-solrj-jetty", version.ref = "solr" }
+javax-servlet-api = { module = "org.eclipse.jetty.toolchain:jetty-servlet-api", version.ref = "javax-servlet" }
+jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api", version.ref = "jakarta-servlet" }
 solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr" }
+solr9-core = { module = "org.apache.solr:solr-core", version.ref = "solr9" }
+duckdb-jdbc = { module = "org.duckdb:duckdb_jdbc", version.ref = "duckdb" }
+solr9-solrj = { module = "org.apache.solr:solr-solrj", version.ref = "solr9" }
+solr9-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr9" }
 lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }

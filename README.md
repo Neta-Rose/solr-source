@@ -9,6 +9,8 @@ Compose SolrCloud for running them. Design decisions and invariants live in
 | [`clause-stats`](source/search-components/clause-stats) | query parser + search component | `{!tap}`, `clauseStats` |
 | [`weak-not-query-parser`](source/query-parsers/weak-not-query-parser) | query parser | `{!weakNot}` |
 | [`whitespace-hybrid-tokenizer`](source/tokenizers/whitespace-hybrid-tokenizer) | tokenizer | `whitespaceHybrid` |
+| [`reindex`](source/request-handlers/reindex) | request handler | `/reindex` |
+| [`data-import`](source/request-handlers/data-import) | request handler | `/dataimport` |
 
 ## Quick start
 
@@ -25,7 +27,7 @@ make down           # stop (make clean also drops volumes and build output)
 | `./gradlew integrationTest` | Embedded Solr core and in-process 2-shard SolrCloud tests. |
 | `./gradlew :deployment-tests:test` | Boots every config set under `configs/` against the built jars. |
 | `./gradlew spotlessApply` | Formats Java with google-java-format. `check` fails on drift. |
-| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`, nothing else. |
+| `./gradlew assemble` | Plugin jars (and any runtime dependencies) into `build/jars/`, nothing else; Solr 9 builds into `build/jars-solr9/`. |
 | `./gradlew :clause-stats:jmh` | JMH benchmark of tap overhead; report in `build/results/jmh/`. |
 | `make configs CONFIGSETS="conf1"` | Re-upload config sets to ZooKeeper without restarting. |
 
@@ -150,6 +152,105 @@ already scores every match, so stats are counted inside it for free. For any oth
 result served from cache, the search itself is left untouched and one extra pass scores the
 matches (no sorting, no document loading): about +17% on a field-sorted request in the
 benchmark below.
+
+## `data-import`: multi-threaded DIH replacement
+
+Fills a collection from a core of another collection, or from Parquet files on S3 or local disk,
+with parallel readers and writers. It accepts DIH's commands and returns DIH's status shape, so
+`solradm coll reindex` works unchanged. Setup, parameters and design are in
+[its README](source/request-handlers/data-import/README.md); a local demo is in
+[`poc/data-import-demo`](poc/data-import-demo).
+
+## `reindex`: Solr-to-Solr reindexing
+
+Copies, re-indexes or repairs a SolrCloud collection from another collection, in the same cluster
+or another one, on Solr 9.10+ and 10, and between the two. It is built on stock Solr: replication,
+cursorMark paging, the target's own router and optimistic concurrency.
+
+| Mode | Use it to | How |
+|---|---|---|
+| `mirror` | Fill an empty collection that has the source's schema and shard layout | Each target leader copies its source shard's index files (`fetchindex`), then its replicas recover from it. Nothing is re-analyzed. Runs as `reprocess` when the layouts differ. |
+| `reprocess` | Fill an empty collection through the target's analysis and update chain | Every source shard is read from a pinned snapshot with cursorMark and written through the target's router. One worker per source shard, spread over the target nodes. |
+| `repair` | Fix a window of a live collection from a good copy while both keep indexing | Compares the window document by document and rewrites only documents missing or older on the target. Each write is conditional, so a concurrent target write always wins. |
+
+**Setup.** Deploy the jar to both clusters (`build/jars-solr9/` for Solr 9) and register the
+handler as `/reindex` in the config set of every collection involved:
+
+```xml
+<requestHandler name="/reindex" class="com.example.solr.reindex.ReindexHandler">
+  <lst name="sources">
+    <lst name="prod-a">
+      <str name="zkHost">zk1:2181,zk2:2181/solr</str>
+      <str name="user">reindexer</str>                         <!-- optional BasicAuth -->
+      <str name="password">${reindex.prodA.password}</str>
+    </lst>
+  </lst>
+  <bool name="allowAdHocSources">false</bool>                  <!-- allow source.zkHost=... -->
+</requestHandler>
+```
+
+For `mirror`, the target nodes must trust the source nodes' URLs:
+`-Dsolr.security.allow.urls=http://solr-a1:8983,http://solr-a2:8983` on Solr 10, `allowUrls` in
+`solr.xml` on Solr 9.
+
+**Use.** Every command goes to the target collection:
+
+```
+/solr/<target>/reindex?command=start&mode=mirror&source=prod-a
+/solr/<target>/reindex?command=start&mode=reprocess&source=prod-a&source.collection=old&update.chain=v2&rebuildReplicas=true
+/solr/<target>/reindex?command=start&mode=repair&source=prod-a&fq=ts:[X TO Y]&compare.newer=field(updated_at)&compare.ignore=indexed_at
+/solr/<target>/reindex?command=status
+/solr/<target>/reindex?command=abort
+/solr/<target>/reindex?command=start&resume=true
+```
+
+| Param | Default | Meaning |
+|---|---|---|
+| `mode` | `reprocess` | `mirror`, `reprocess` or `repair`. |
+| `source` | this cluster | A source named in the handler config. |
+| `source.zkHost` | | An ad hoc source cluster, when `allowAdHocSources` is on. |
+| `source.collection` | the target's name | |
+| `q`, `fq` | `*:*` | Scope. For `repair` it is applied on both sides. |
+| `update.chain` | the default chain | Target update chain for written documents. |
+| `rebuildReplicas` | `false` | `reprocess`: removes the target followers for the load and adds them back, so each document is analyzed once, on its leader, instead of once per replica. |
+| `compare.newer` | | `repair`: function queries compared in order, e.g. `field(seq_l)` then `ms(updated_at)`; the higher side wins. Without it, any difference makes the source win. |
+| `compare.ignore` | | `repair`: fields left out of the comparison, such as fields each cluster computes itself. |
+| `dryRun` | `false` | `repair`: count, write nothing. |
+| `batchSize` | `1000` | Documents per page. |
+| `writers` | `4` | Concurrent update batches per worker. |
+| `allowLossy` | `false` | Copy even when source fields are neither stored nor docValues; those fields are lost. |
+| `resume` | `false` | Continue the last failed, aborted or lost job from its saved cursors. |
+
+`status` returns the job record: state (`RUNNING`, `SUCCEEDED`, `FAILED`, `ABORTED`, or `LOST` when
+its node died), per-shard progress and cursors, and totals (`read`, `written`; for `repair` also
+`missing`, `differing`, `targetNewer`, `identical`).
+
+**Guarantees.**
+- Reads see one point in time: each source shard is read from a pinned searcher, kept while in use.
+- `reprocess` verifies that the target holds exactly the source scope, and every job ends only
+  when each target replica matches its leader.
+- `repair` never overwrites a newer write: missing documents are written only if still absent
+  (`_version_=-1`), differing ones only if unchanged since read (`_version_` as read).
+- One job per collection. Status, abort and resume work from any node; job state lives in
+  ZooKeeper, and workers stop on their own if their coordinator dies.
+- `start`, `abort` and the node-to-node commands need collection-admin rights; `status` needs read.
+
+**Performance.** 1M documents, two 2-node clusters (4 shards x 2 replicas each side) on one
+4-core, 16 GB machine, warm caches; wall-clock until every target replica has caught up:
+
+| Job | Time | Alternative |
+|---|---|---|
+| `mirror` | 13-17 s | `BACKUP` + `RESTORE` 21 s, same cluster only |
+| `reprocess` | 164 s | hand-written parallel cursorMark copy 173 s; `REINDEXCOLLECTION` 945 s |
+| `reprocess&rebuildReplicas=true` | 87 s | |
+| `repair` of a 10% window with 2,000 damaged documents | 8 s, wrote exactly 2,000 | a full `reprocess` 164 s |
+
+**Limits.**
+- `mirror` needs an idle, empty target: writes made during the fetch are lost. A scoped mirror
+  copies the shards, then deletes what is out of scope.
+- `reprocess` needs an empty target; use `repair` for a live one.
+- Nothing is deleted from the target because the source lacks it.
+- Nested documents need `_nest_path_` in the schema.
 
 ## `weak-not-query-parser`: per-occurrence NOT
 

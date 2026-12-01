@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<config>
+  <luceneMatchVersion>10.0.0</luceneMatchVersion>
+  <dataDir>${solr.data.dir:}</dataDir>
+  <directoryFactory name="DirectoryFactory" class="solr.NRTCachingDirectoryFactory"/>
+  <schemaFactory class="ClassicIndexSchemaFactory"/>
+
+  <updateHandler class="solr.DirectUpdateHandler2">
+    <updateLog/>
+    <autoCommit>
+      <maxTime>60000</maxTime>
+      <openSearcher>false</openSearcher>
+    </autoCommit>
+  </updateHandler>
+
+  <query>
+    <filterCache size="64" initialSize="64" autowarmCount="0"/>
+    <queryResultCache size="64" initialSize="64" autowarmCount="0"/>
+    <documentCache size="64" initialSize="64" autowarmCount="0"/>
+  </query>
+
+  <requestHandler name="/select" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="df">everything</str>
+    </lst>
+  </requestHandler>
+  <requestHandler name="/update" class="solr.UpdateRequestHandler"/>
+
+  <requestHandler name="/reindex" class="com.example.solr.reindex.ReindexHandler">
+    <lst name="defaults">
+      <int name="batchSize">200</int>
+    </lst>
+    <bool name="allowAdHocSources">true</bool>
+  </requestHandler>
+
+  <updateRequestProcessorChain name="enrich">
+    <processor class="solr.CloneFieldUpdateProcessorFactory">
+      <str name="source">title</str>
+      <str name="dest">title_copy_s</str>
+    </processor>
+    <processor class="solr.LogUpdateProcessorFactory"/>
+    <processor class="solr.DistributedUpdateProcessorFactory"/>
+    <processor class="solr.RunUpdateProcessorFactory"/>
+  </updateRequestProcessorChain>
+</config>

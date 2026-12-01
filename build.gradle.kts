@@ -29,6 +29,14 @@ val pluginJars by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("jars"))
 }
 
+val solr9PluginJars by tasks.registering(Sync::class) {
+    description = "Solr 9 builds of the plugins that have one, with the plugins' runtime dependencies."
+    from(solrPlugins.map { plugins ->
+        plugins.incoming.artifactView { componentFilter { it !is ProjectComponentIdentifier } }.files
+    })
+    into(layout.buildDirectory.dir("jars-solr9"))
+}
+
 tasks.named("assemble") {
-    dependsOn(pluginJars)
+    dependsOn(pluginJars, solr9PluginJars)
 }

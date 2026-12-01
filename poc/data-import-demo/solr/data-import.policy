@@ -1,0 +1,8 @@
+grant codeBase "file:/opt/solr/lib/-" {
+  permission java.security.AllPermission;
+};
+
+grant {
+  permission java.net.URLPermission "http://*:*/-", "*:*";
+  permission java.net.URLPermission "https://*:*/-", "*:*";
+};
