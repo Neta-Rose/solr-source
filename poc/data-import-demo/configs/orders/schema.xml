@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="orders" version="1.7">
+  <uniqueKey>id</uniqueKey>
+
+  <fieldType name="string" class="solr.StrField" sortMissingLast="true" docValues="true"/>
+  <fieldType name="pint" class="solr.IntPointField" docValues="true"/>
+  <fieldType name="plong" class="solr.LongPointField" docValues="true"/>
+  <fieldType name="pdouble" class="solr.DoublePointField" docValues="true"/>
+  <fieldType name="pdate" class="solr.DatePointField" docValues="true"/>
+  <fieldType name="nest_path" class="solr.NestPathField"/>
+  <fieldType name="ignored" class="solr.StrField" indexed="false" stored="false" docValues="false" multiValued="true"/>
+  <fieldType name="text" class="solr.TextField" positionIncrementGap="100">
+    <analyzer>
+      <tokenizer class="solr.StandardTokenizerFactory"/>
+      <filter class="solr.LowerCaseFilterFactory"/>
+    </analyzer>
+  </fieldType>
+
+  <field name="id" type="string" indexed="true" stored="true" required="true"/>
+  <field name="_version_" type="plong" indexed="false" stored="false"/>
+  <field name="_root_" type="string" indexed="true" stored="false" docValues="false"/>
+  <field name="_nest_path_" type="nest_path"/>
+  <field name="doc_type" type="string" indexed="true" stored="true"/>
+
+  <field name="customer" type="string" indexed="true" stored="true"/>
+  <field name="status" type="string" indexed="true" stored="true"/>
+  <field name="total" type="pdouble" indexed="true" stored="true"/>
+  <field name="created" type="pdate" indexed="true" stored="true"/>
+  <field name="notes" type="text" indexed="true" stored="true"/>
+
+  <field name="sku" type="string" indexed="true" stored="true"/>
+  <field name="item_name" type="text" indexed="true" stored="true"/>
+  <field name="qty" type="pint" indexed="true" stored="true"/>
+  <field name="price" type="pdouble" indexed="true" stored="true"/>
+
+  <field name="code" type="string" indexed="true" stored="true"/>
+  <field name="amount" type="pdouble" indexed="true" stored="true"/>
+
+  <field name="text_all" type="text" indexed="true" stored="false" multiValued="true"/>
+
+  <dynamicField name="ignored_*" type="ignored"/>
+
+  <copyField source="notes" dest="text_all"/>
+  <copyField source="item_name" dest="text_all"/>
+</schema>

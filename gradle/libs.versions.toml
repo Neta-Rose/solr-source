@@ -3,6 +3,7 @@ java = "21"
 solr = "10.0.0"
 lucene = "10.3.2"
 solr9 = "9.10.0"
+duckdb = "2.0.0.1"
 solr9-latest = "9.11.0"
 junit = "5.14.4"
 assertj = "3.27.7"
@@ -21,6 +22,7 @@ javax-servlet-api = { module = "org.eclipse.jetty.toolchain:jetty-servlet-api", 
 jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api", version.ref = "jakarta-servlet" }
 solr-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr" }
 solr9-core = { module = "org.apache.solr:solr-core", version.ref = "solr9" }
+duckdb-jdbc = { module = "org.duckdb:duckdb_jdbc", version.ref = "duckdb" }
 solr9-solrj = { module = "org.apache.solr:solr-solrj", version.ref = "solr9" }
 solr9-test-framework = { module = "org.apache.solr:solr-test-framework", version.ref = "solr9" }
 lucene-test-framework = { module = "org.apache.lucene:lucene-test-framework", version.ref = "lucene" }

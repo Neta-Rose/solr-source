@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<config>
+  <luceneMatchVersion>9.12</luceneMatchVersion>
+  <dataDir>${solr.data.dir:}</dataDir>
+  <directoryFactory name="DirectoryFactory" class="solr.NRTCachingDirectoryFactory"/>
+  <schemaFactory class="ClassicIndexSchemaFactory"/>
+
+  <indexConfig>
+    <ramBufferSizeMB>64</ramBufferSizeMB>
+  </indexConfig>
+
+  <updateHandler class="solr.DirectUpdateHandler2">
+    <updateLog/>
+    <autoCommit>
+      <maxTime>15000</maxTime>
+      <openSearcher>false</openSearcher>
+    </autoCommit>
+  </updateHandler>
+
+  <query>
+    <filterCache size="64" initialSize="64" autowarmCount="0"/>
+    <queryResultCache size="64" initialSize="64" autowarmCount="0"/>
+    <documentCache size="512" initialSize="512" autowarmCount="0"/>
+  </query>
+
+  <requestHandler name="/select" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="df">text_all</str>
+    </lst>
+  </requestHandler>
+
+  <requestHandler name="/dih" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="df">text_all</str>
+      <bool name="distrib">false</bool>
+    </lst>
+  </requestHandler>
+
+  <requestHandler name="/dataimport" class="com.example.solr.dataimport.DataImportHandler">
+    <lst name="defaults">
+      <int name="readers">4</int>
+      <int name="writers">4</int>
+      <int name="rows">1000</int>
+      <int name="batchSize">1000</int>
+      <arr name="duckdb.init">
+        <str>SET extension_directory='/opt/duckdb/extensions'</str>
+        <str>LOAD httpfs</str>
+        <str>SET memory_limit='256MB'</str>
+        <str>SET s3_endpoint='s3:8333'</str>
+        <str>SET s3_url_style='path'</str>
+        <str>SET s3_use_ssl=false</str>
+        <str>SET s3_region='us-east-1'</str>
+        <str>SET s3_access_key_id='demo'</str>
+        <str>SET s3_secret_access_key='demo'</str>
+      </arr>
+    </lst>
+  </requestHandler>
+
+  <requestHandler name="/dataimport-legacy" class="org.apache.solr.handler.dataimport.DataImportHandler">
+    <lst name="defaults">
+      <str name="config">data-config.xml</str>
+    </lst>
+  </requestHandler>
+</config>

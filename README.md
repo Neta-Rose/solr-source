@@ -10,6 +10,7 @@ Compose SolrCloud for running them. Design decisions and invariants live in
 | [`weak-not-query-parser`](source/query-parsers/weak-not-query-parser) | query parser | `{!weakNot}` |
 | [`whitespace-hybrid-tokenizer`](source/tokenizers/whitespace-hybrid-tokenizer) | tokenizer | `whitespaceHybrid` |
 | [`reindex`](source/request-handlers/reindex) | request handler | `/reindex` |
+| [`data-import`](source/request-handlers/data-import) | request handler | `/dataimport` |
 
 ## Quick start
 
@@ -151,6 +152,14 @@ already scores every match, so stats are counted inside it for free. For any oth
 result served from cache, the search itself is left untouched and one extra pass scores the
 matches (no sorting, no document loading): about +17% on a field-sorted request in the
 benchmark below.
+
+## `data-import`: multi-threaded DIH replacement
+
+Fills a collection from a core of another collection, or from Parquet files on S3 or local disk,
+with parallel readers and writers. It accepts DIH's commands and returns DIH's status shape, so
+`solradm coll reindex` works unchanged. Setup, parameters and design are in
+[its README](source/request-handlers/data-import/README.md); a local demo is in
+[`poc/data-import-demo`](poc/data-import-demo).
 
 ## `reindex`: Solr-to-Solr reindexing
 

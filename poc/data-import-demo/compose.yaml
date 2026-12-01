@@ -1,0 +1,139 @@
+name: data-import-demo
+
+x-solr: &solr
+  image: ${SOLR_IMAGE:-mirror.gcr.io/library/solr:9.10}
+  depends_on:
+    init:
+      condition: service_completed_successfully
+    fetch:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://localhost:8983/solr/admin/info/system?wt=json >/dev/null"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+
+x-solr-opts: &solr-opts -Djava.security.properties=/opt/data-import/data-import.security -Dsolr.sharedLib=/opt/legacy-dih
+
+services:
+  zookeeper:
+    image: ${ZK_IMAGE:-mirror.gcr.io/library/zookeeper:3.9}
+    environment:
+      JVMFLAGS: "-Xmx256m"
+      ZOO_4LW_COMMANDS_WHITELIST: "ruok,mntr"
+
+  init:
+    image: ${SOLR_IMAGE:-mirror.gcr.io/library/solr:9.10}
+    entrypoint: ["bash", "/scripts/init.sh"]
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./configs:/configs:ro
+    depends_on: [zookeeper]
+
+  fetch:
+    image: ${PYTHON_IMAGE:-mirror.gcr.io/library/python:3.13-slim}
+    entrypoint: ["python", "/scripts/fetch.py"]
+    environment:
+      DUCKDB_VERSION: ${DUCKDB_VERSION:-2.0.0}
+      LEGACY_DIH_VERSION: ${LEGACY_DIH_VERSION:-9.7.0}
+    volumes:
+      - ./scripts:/scripts:ro
+      - duckdb-extensions:/extensions
+      - legacy-dih:/legacy-dih
+
+  s3:
+    image: ${S3_IMAGE:-mirror.gcr.io/chrislusf/seaweedfs:latest}
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-volume.max=50", "-master.volumeSizeLimitMB=512"]
+    ports: ["8333:8333", "8888:8888"]
+    volumes:
+      - s3-data:/data
+
+  solr-prod:
+    <<: *solr
+    hostname: solr-prod
+    ports: ["8981:8983"]
+    environment:
+      ZK_HOST: zookeeper:2181/prod
+      SOLR_HOST: solr-prod
+      SOLR_HEAP: ${SOLR_HEAP:-768m}
+      SOLR_OPTS: *solr-opts
+    volumes:
+      - ${PLUGIN_JARS:-../../build/jars-solr9}:/opt/solr/lib:ro
+      - legacy-dih:/opt/legacy-dih:ro
+      - duckdb-extensions:/opt/duckdb/extensions:ro
+      - ./solr:/opt/data-import:ro
+      - prod-data:/var/solr
+
+  solr-control:
+    <<: *solr
+    hostname: solr-control
+    ports: ["8982:8983"]
+    environment:
+      ZK_HOST: zookeeper:2181/control
+      SOLR_HOST: solr-control
+      SOLR_HEAP: ${SOLR_HEAP:-768m}
+      SOLR_OPTS: *solr-opts
+    volumes:
+      - ${PLUGIN_JARS:-../../build/jars-solr9}:/opt/solr/lib:ro
+      - legacy-dih:/opt/legacy-dih:ro
+      - duckdb-extensions:/opt/duckdb/extensions:ro
+      - ./solr:/opt/data-import:ro
+      - control-data:/var/solr
+
+  solr-version:
+    <<: *solr
+    hostname: solr-version
+    ports: ["8983:8983"]
+    environment:
+      ZK_HOST: zookeeper:2181/version
+      SOLR_HOST: solr-version
+      SOLR_HEAP: ${SOLR_HEAP:-768m}
+      SOLR_OPTS: *solr-opts
+    volumes:
+      - ${PLUGIN_JARS:-../../build/jars-solr9}:/opt/solr/lib:ro
+      - legacy-dih:/opt/legacy-dih:ro
+      - duckdb-extensions:/opt/duckdb/extensions:ro
+      - ./solr:/opt/data-import:ro
+      - version-data:/var/solr
+
+  seed:
+    image: ${PYTHON_IMAGE:-mirror.gcr.io/library/python:3.13-slim}
+    entrypoint: ["python", "/scripts/seed.py"]
+    environment:
+      PRODUCTS: ${PRODUCTS:-300000}
+      ORDERS: ${ORDERS:-100000}
+    volumes:
+      - ./scripts:/scripts:ro
+    depends_on:
+      s3: {condition: service_started}
+      solr-prod: {condition: service_healthy}
+      solr-control: {condition: service_healthy}
+      solr-version: {condition: service_healthy}
+
+  solradm:
+    image: ${PYTHON_IMAGE:-mirror.gcr.io/library/python:3.13-slim}
+    hostname: solradm
+    working_dir: /work
+    entrypoint: ["bash", "/scripts/solradm-entrypoint.sh"]
+    environment:
+      DUCKDB_VERSION: ${DUCKDB_VERSION:-2.0.0}
+      TERM: xterm-256color
+    volumes:
+      - ${SOLRADM_DIR:-../../../solradm}:/src/solradm:ro
+      - ./solradm/settings.yaml:/seed/settings.yaml:ro
+      - ./scripts:/scripts:ro
+      - duckdb-extensions:/opt/duckdb/extensions:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/ready"]
+      interval: 3s
+      retries: 200
+    depends_on:
+      seed: {condition: service_completed_successfully}
+
+volumes:
+  prod-data:
+  control-data:
+  version-data:
+  s3-data:
+  duckdb-extensions:
+  legacy-dih:

@@ -1,0 +1,2 @@
+networkaddress.cache.ttl=30
+policy.url.3=file:/opt/data-import/data-import.policy

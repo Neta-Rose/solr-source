@@ -66,15 +66,10 @@ val solr9Jar by tasks.registering(Jar::class) {
     from(solr9.output)
 }
 
-val collectSolr9PluginJars by tasks.registering(Sync::class) {
+rootProject.tasks.named<Sync>("solr9PluginJars") {
     from(solr9Jar)
-    into(rootProject.layout.buildDirectory.dir("jars-solr9"))
 }
 
 tasks.named("check") {
     dependsOn(solr9TestRuns)
-}
-
-tasks.named("assemble") {
-    dependsOn(collectSolr9PluginJars)
 }
