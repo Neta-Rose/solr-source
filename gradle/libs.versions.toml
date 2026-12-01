@@ -1,18 +1,18 @@
 [versions]
 java = "21"
-solr = "10.0.0"
-lucene = "10.3.2"
-solr9 = "9.10.0"
-duckdb = "2.0.0.1"
+solr = "10.1.0"
+lucene = "10.6.0"
+solr9 = "10.1.0"
+duckdb = "2.0.1.0"
 solr9-latest = "9.11.0"
-junit = "5.14.4"
+junit = "6.1.3"
 assertj = "3.27.7"
 jqwik = "1.10.2"
 asm = "9.11.1"
 googleJavaFormat = "1.35.0"
-errorprone = "2.50.0"
+errorprone = "2.53.0"
 jmh = "1.37"
-jakarta-servlet = "6.0.0"
+jakarta-servlet = "6.1.0"
 javax-servlet = "4.0.9"
 
 [libraries]
@@ -32,6 +32,6 @@ jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
 asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
 errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }
 
-spotless-gradle-plugin = { module = "com.diffplug.spotless:spotless-plugin-gradle", version = "8.10.4" }
+spotless-gradle-plugin = { module = "com.diffplug.spotless:spotless-plugin-gradle", version = "8.12.0" }
 errorprone-gradle-plugin = { module = "net.ltgt.gradle:gradle-errorprone-plugin", version = "5.1.1" }
 jmh-gradle-plugin = { module = "me.champeau.jmh:jmh-gradle-plugin", version = "0.7.3" }
